@@ -1,12 +1,13 @@
-# Phase 1 — Architecture Review
+# Phase 1: Architecture review
 
-**Date**: 2026-12-03
-**Method**: three independent reviewers, each reading every design document through one lens: security, internal consistency, and coverage of the requirements. 77 raw findings (9 critical, 44 major, 24 minor); after merging duplicates reported by several reviewers, 6 distinct critical issues remain. Every finding was resolved in the docs, either by a design change or by an explicit stretch / known-limitation entry. No code existed at review time, so this is a design review, not a validation of an implementation.
+Date: 2026-12-03
+
+Method: three independent reviewers each read every design document through one lens: security, internal consistency, or coverage of the requirements. They raised 77 raw findings (9 critical, 44 major, 24 minor). After duplicates reported by several reviewers were merged, 6 distinct critical issues remained. Every finding was resolved in the docs, either by a design change or by an explicit stretch or known-limitation entry. No code existed at review time, so the review covers the design only and validates no implementation.
 
 ## Critical findings
 
 | Finding | Resolution |
-|---|---|
+| - | - |
 | RLS made pre-tenant lookups impossible (API key by prefix, refresh token by hash, memberships at login) as well as cross-tenant worker jobs, which invited a quiet bypass | Dedicated `agentops_auth` role: `BYPASSRLS`, but granted only on identity tables. Worker jobs list tenant IDs through it, then run one scoped transaction per tenant. |
 | Account pre-hijacking and enumeration through "add member by email" | Invitation tokens bound to the invited email and shared out of band. Uniform 202 on invite. |
 | Client-chosen execution primary key: a cross-tenant existence oracle and ingestion blocking | Server-generated row IDs. Idempotency on `(tenant_id, trace_id)` and `(tenant_id, execution_id, span_id)`. |
@@ -17,7 +18,7 @@
 ## Major findings (grouped)
 
 | Theme | Resolution |
-|---|---|
+| - | - |
 | RLS predicate errors when unset; tenant lost after a commit; NULL-tenant audit inserts | `NULLIF(current_setting(..., true), '')`, `set_config(..., true)` in an `after_begin` hook, pool reset, explicit per-command audit policies. |
 | Sensitive global tables (`users`, wrapped DEKs, `model_prices`) | Column grants, RLS on `tenants`, a `tenant_data_keys` table under RLS, SELECT-only prices. |
 | Stale role in the JWT, removed members keep refreshing, admins can act on owners | Role read per request; refresh re-checks membership; role ≤ caller rules; owner-only owner changes. |
@@ -39,7 +40,7 @@
 
 ## Minor findings
 
-API key format ambiguity (prefix alphabet, hex secret, pepper versioning), self-inflicted lockout and refresh-race logouts, origin spoofing through ingestion, the webhook URL treated as a secret, the CSRF wording, `last_used_at` write amplification, the root span owner, the partition key decision, the crypto-shredding claim on backups, the `phase: complete` event for already-finished calls, the missing auth screens, the README open-decisions reference. All are addressed in the corresponding documents.
+The minor findings were: API key format ambiguity (prefix alphabet, hex secret, pepper versioning), self-inflicted lockout and refresh-race logouts, origin spoofing through ingestion, the webhook URL treated as a secret, the CSRF wording, `last_used_at` write amplification, the root span owner, the partition key decision, the crypto-shredding claim on backups, the `phase: complete` event for already-finished calls, the missing auth screens, and the README open-decisions reference. The corresponding documents address all of them.
 
 ## Accepted residual risks
-Listed in [security-model.md § Known limitations](../security-model.md#known-limitations--residual-risks).
+Listed in [security-model.md § Known limitations and residual risks](../security-model.md#known-limitations-and-residual-risks).

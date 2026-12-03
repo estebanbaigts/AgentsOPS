@@ -1,0 +1,259 @@
+# AgentOps: Product specification and system architecture
+
+Status: Phase 1, revised after the architecture review (see [reviews/phase-1-architecture-review.md](reviews/phase-1-architecture-review.md)) and awaiting approval. Nothing in this document is implemented yet.
+
+## 1. Product specification
+
+AgentOps is an observability and reliability platform for AI agents. It answers four questions for an engineering team:
+
+1. What did my agent do? A full trace of an execution: LLM calls, tool calls, decisions, retries and errors, with parent/child structure and timing.
+2. What did it cost? Tokens and estimated USD cost per call, per execution, per agent and per model, over time.
+3. Where does it fail and why? Error distribution, failing steps, stack traces, latency outliers, and alerts on thresholds.
+4. Is it getting better or worse? Evaluations (deterministic tests and clearly labelled model-based judgements) compared across executions and over time.
+
+### Personas
+
+| Persona | Needs |
+| - | - |
+| Agent developer | Instrument an agent with a few lines of SDK code, debug a failing run step by step. |
+| Team lead / SRE | Dashboards, alerts on failure rate / latency / cost, history of incidents. |
+| Org admin | Users, roles, API keys, retention and redaction policy. |
+
+### Data sources (origins)
+
+Every execution carries an explicit `origin`, shown in the UI and filterable everywhere. The server sets the origin and never accepts it from a client.
+
+| Origin | Produced by | Meaning |
+| - | - | - |
+| `sdk` | Ingestion API (SDK or direct calls) | Executions of the customer's own agents. Every ingestion route forces this value. |
+| `runtime` | AgentOps execution runtime | Server-side declarative workflows (no arbitrary code). |
+| `demo` | Deterministic simulation engine | Synthetic data, written only into a tenant flagged `is_demo`. The UI shows a permanent "Demo data" banner in such a tenant and an origin badge on every execution. |
+
+### Acceptance: the final flow
+
+v1 is "done" when an automated end-to-end test against `docker compose` passes these steps in order:
+
+1. Start the stack.
+2. Register an account.
+3. Register an agent.
+4. Instrument a script with the SDK.
+5. Run a runtime workflow.
+6. Inspect the trace tree and individual spans.
+7. Read tokens, latency and cost.
+8. Run an evaluation suite.
+9. Find the failing executions.
+10. Create an alert rule and see it trigger.
+
+The README "Status" table lists a feature only once it is validated.
+
+### Out of scope for v1 (explicitly)
+
+- Executing user-provided code on the server.
+- Automatic instrumentation of arbitrary agent frameworks (see [sdk-design.md](sdk-design.md) for what is automatic and what is explicit).
+- Search inside encrypted payloads (trade-off T4).
+- Email delivery, SSO/SAML, billing.
+- Items in the roadmap's Stretch list (webhook notifications, OTLP export, SDK client wrappers, tenant-defined regex redaction rules, critical-path analysis).
+
+## 2. System architecture
+
+The system is a modular monolith plus a worker process, with no microservices. The API image and the worker image are built from the same codebase, so business logic lives in exactly one place.
+
+```mermaid
+flowchart LR
+  subgraph Client side
+    SDK[Python SDK<br/>agentops]
+    UI[Web UI<br/>React + Vite]
+  end
+
+  subgraph Edge
+    PROXY[Caddy<br/>TLS termination]
+  end
+
+  subgraph AgentOps backend - one codebase
+    API[FastAPI app<br/>api/v1 routers]
+    SEC[Security layer<br/>authn, authz, redaction,<br/>encryption, rate limit, audit]
+    SVC[Service layer<br/>agents, executions, ingestion,<br/>analytics, evaluations, alerts]
+    RT[Execution runtime<br/>declarative workflows]
+    PROV[LLM providers<br/>openai, anthropic, mock]
+    WK[Celery worker + beat<br/>runtime runs, evaluations,<br/>alert eval, reapers, retention]
+  end
+
+  subgraph Data - private network only
+    PG[(PostgreSQL 16<br/>RLS enabled)]
+    RD[(Redis 7<br/>broker, rate limits, caches)]
+  end
+
+  SDK ==>|HTTPS + API key| PROXY
+  UI ==>|HTTPS + JWT| PROXY
+  PROXY ==> API
+  API ==> SEC ==> SVC
+  SVC ==> PG
+  SVC ==>|enqueue ids only| RD
+  WK ==>|consume| RD
+  WK ==> SVC
+  SVC ==> RT ==> PROV
+  SEC ==> RD
+```
+
+### Backend module layout
+
+```
+backend/src/agentops_server/
+  core/          config (pydantic-settings), logging (structlog JSON), errors, ids, clock
+  db/            engines (app + auth roles), tenant-scoped session, base model, alembic migrations
+  security/      passwords (argon2id), tokens (JWT + refresh rotation), api_keys,
+                 crypto (envelope encryption), redaction/, rate_limit, audit, rbac
+  domain/        pure logic, no I/O: execution state machine, span merge rules, cost
+                 calculation, evaluators, alert rule evaluation, trace tree building
+  modules/
+    auth/        register, login, refresh, invitations
+    tenants/     members, roles, settings (retention, redaction, allowed providers)
+    agents/
+    executions/  executions + spans (traces), ingestion
+    llm/         provider abstraction + pricing
+    runtime/     workflow definitions, runner (timeouts, retries, cancellation)
+    analytics/
+    evaluations/
+    alerts/
+    demo/        deterministic simulation engine
+  worker/        celery app, task wrappers (thin: call services), beat schedule
+  cli.py         operator commands (demo seed, key rotation)
+  main.py        app factory, middleware, exception handlers
+```
+
+Rules:
+- Routers do HTTP only: parse, authorize via a dependency, call a service, shape the response.
+- Services own transactions and orchestration. They take a `TenantContext` and never read the tenant from the payload.
+- Domain functions are pure and carry most unit tests.
+- Celery tasks are thin wrappers. They receive IDs only, open a tenant-scoped session and call the same services the API uses.
+
+### Request lifecycle
+
+1. Caddy terminates TLS and forwards to uvicorn, whose `forwarded_allow_ips` setting trusts the proxy only.
+2. Middleware: request ID, body size limit, a pre-authentication rate limit keyed by client IP, and a structured access log (redacted, no query values).
+3. The auth dependency resolves the principal (user JWT or API key) through the auth role (see [security-model.md](security-model.md#database-roles-and-row-level-security)), then loads the caller's current role from `memberships` (short Redis cache, invalidated on change). The JWT carries no role.
+4. Per-principal rate limit (Redis).
+5. The tenant-scoped DB session sets `app.tenant_id` with `set_config(..., true)` at the start of every transaction (SQLAlchemy `after_begin` hook, bound parameters), so RLS applies even when a service commits several times. Connections are reset on return to the pool.
+6. The service executes. One exception handler maps domain errors to RFC 7807 problem responses.
+
+## 3. Execution and tracing model
+
+- One execution is one trace. The client supplies `trace_id` (32 lowercase hex chars, W3C trace-context format) and the server generates the execution's `id`. The idempotency key is `(tenant_id, trace_id)`.
+- Every recorded operation is a span (`span_id`, 16 hex chars, unique within its execution) with an optional `parent_span_id`, a `kind`, start/end time and status. Point-in-time events, such as a decision or a retry notice, are spans whose end equals their start.
+- Span kinds are `llm_call`, `tool_call`, `agent_decision`, `retry`, `error` and `custom`. The execution itself is the root of the trace tree: spans with no parent, or whose parent is unknown, attach to it. No span of kind `execution` exists, so a trace never has zero or two roots.
+- The SDK's `tool_call` / `tool_result` pair maps to one span: the call opens it and the result closes it.
+- IDs and attribute names follow OpenTelemetry (W3C IDs, GenAI semantic conventions such as `gen_ai.system`, `gen_ai.request.model`, `gen_ai.usage.input_tokens`), so an OTLP export can be added later without a data migration (stretch).
+
+### Execution state machine
+
+```
+PENDING ──▶ RUNNING ──▶ COMPLETED
+   │           ├──────▶ FAILED      (error, timeout, retries exhausted, abandoned)
+   │           └──────▶ CANCELLED
+   └────────────────────▶ CANCELLED
+```
+
+| Origin | From → To | Actor |
+| - | - | - |
+| sdk | (create) → RUNNING | `POST /executions` or `/ingest` create item; `started_at` from the client |
+| sdk | RUNNING → COMPLETED / FAILED / CANCELLED | completion item (`/complete` or `/ingest`) |
+| sdk | RUNNING → FAILED (`error_type = abandoned`) | reaper: no new span for `AGENTOPS_SDK_STALE_TIMEOUT_MIN` (default 30) |
+| runtime | (create) → PENDING | `POST /workflows/{id}/runs` |
+| runtime | PENDING → RUNNING | worker, `UPDATE ... WHERE status = 'PENDING' RETURNING id` (exits if 0 rows, so redelivered tasks never run twice) |
+| runtime | RUNNING → COMPLETED / FAILED | worker; FAILED with `error_type = deadline_exceeded` from `asyncio.timeout` or from the reaper |
+| runtime | PENDING / RUNNING → CANCELLED | `POST /executions/{id}/cancel`; the runner re-reads status before each step and stops |
+| any | PENDING → re-enqueued | reaper, for runtime executions still PENDING after 5 min (lost enqueue) |
+
+Terminal states are final. Every transition is a conditional `UPDATE ... WHERE status = <expected>`. Repeating the same terminal transition is an idempotent no-op, and a different terminal status returns a 409. Late spans for a terminal execution are stored, since they happened, but they never change its status.
+
+### Ingestion semantics
+
+The full contract is in [api-contract.md](api-contract.md#ingestion). In short:
+- `/ingest` processes items independently and returns per-item results. Request-level errors are reserved for auth, size and envelope schema problems.
+- The SDK repeats the idempotent execution-create item in every batch that carries that execution's spans or completion, so a lost earlier batch never orphans later spans.
+- Span upserts merge start and end halves with fixed per-column rules: start fields are never overwritten and end fields are only filled. Retries, replays and end-before-start are therefore all safe.
+- Execution totals (tokens, cost) are recomputed from the execution's `llm_call` spans in the same transaction as every span batch and completion. They are never incremented.
+- Redaction runs on full values before truncation and before encryption.
+
+### Execution runtime (server-side)
+
+The runtime runs declarative workflows only. The v1 definition schema is validated with Pydantic and immutable per version:
+
+```json
+{
+  "deadline_s": 120,
+  "input_schema": { "type": "object" },
+  "steps": [
+    { "id": "plan", "type": "llm", "provider": "mock", "model": "mock-small",
+      "prompt_template": "Plan research for: $query", "timeout_s": 30,
+      "retry": { "max_attempts": 3, "backoff_s": 1.0, "on": ["rate_limited", "timeout", "provider_error"] } },
+    { "id": "search", "type": "tool", "tool": "mock_search", "args": { "query": "$query" }, "timeout_s": 10 },
+    { "id": "check", "type": "branch",
+      "if": { "path": "steps.search.output.count", "equals": 0 }, "then": "fallback", "else": "summarize" }
+  ]
+}
+```
+
+- `prompt_template` and tool args use `string.Template` substitution from the execution input and earlier step outputs. There is no expression language and no `eval`.
+- The v1 built-in tools are `calculator` (AST-restricted arithmetic), `json_extract`, `template` and `mock_search` (deterministic fixtures). There are no network tools.
+- `provider` is a name from the server's configured provider list and must be in the tenant's `allowed_providers`. Definitions cannot contain URLs or credentials.
+- Each step has a timeout and a retry policy (exponential backoff with jitter, retryable error classes). Each attempt is a span with its `attempt` number, with a `retry` span between attempts. `asyncio.timeout(deadline_s)` enforces the global deadline; the Celery `time_limit` (`deadline_s + 30`) is only a backstop.
+- Per-tenant quotas are checked before enqueue and again inside the task: concurrent runtime executions, LLM tokens per day and estimated cost per day.
+
+## 4. LLM monitoring and cost
+
+- The `LLMProvider` protocol is `async complete(request) -> LLMResponse`, with normalised usage (`input_tokens`, `output_tokens`), latency and typed errors (`RateLimited`, `Timeout`, `ProviderError`, `InvalidRequest`).
+- Implementations: `OpenAICompatibleProvider` (chat completions API; reports `gen_ai.system` from `AGENTOPS_OPENAI_COMPAT_SYSTEM`, default `openai`), `AnthropicProvider` (Messages API) and `MockProvider` (deterministic from a seed; used in tests and the demo).
+- Base URLs and credentials come only from server configuration (environment / secret store). Tenants reference providers by name. `tenants.allowed_providers` defaults to `{mock}`, and enabling an external provider is an audited owner action.
+- Provider vocabulary: there is one canonical value, equal to `gen_ai.system` (`openai`, `anthropic`, `mock`, or the free text an SDK user reports). Agents, spans and prices all use it.
+- Cost is computed server-side at ingestion from the versioned `model_prices` table. The lookup tries an exact `(provider, model)` match first, then the longest `model_prices.model` prefix match (for dated model IDs), and otherwise treats the model as unknown. A computed price always wins. A client-reported `usage.cost_usd` is used only for unknown models (`cost_source = client_reported`); otherwise `cost_source = unknown_model` and `cost_usd = NULL`. Prices are seed data with a dated source note, never constants in code, and the UI labels all costs as *estimated*.
+
+## 5. Analytics
+
+Aggregations are SQL over `executions` and `spans` through the tenant-scoped session. Definitions:
+- Success rate = COMPLETED / (COMPLETED + FAILED), over terminal executions only. `failure_rate` alerts use the same denominator.
+- Execution-level filters by provider/model mean "has at least one `llm_call` span with that provider/model" (`EXISTS` subquery). LLM metrics (tokens, latency per call, cost, error rate) filter spans directly.
+- The origin filter excludes `demo` by default, except in a demo tenant, where it defaults to `demo`.
+- Every cost sum is reported next to `unknown_cost_executions`, so unknown prices never show up as $0.
+- Time series use `date_trunc` buckets chosen from the range, and percentiles use `percentile_cont`.
+
+Guardrails on the shared database: a `statement_timeout` of 10 s for the app role (3 s via `SET LOCAL` on analytics routes), `idle_in_transaction_session_timeout`, a per-tenant concurrency limit on analytics (Redis), and span-level analytics ranges capped at 90 days until rollups exist.
+
+## 6. Evaluations
+
+- Deterministic evaluators are pure functions in `domain/evaluators`: `exact_match`, `contains`, `regex_match` (Python `re` on server-defined, length-limited patterns, run with a size cap), `json_schema` (structured output validation), `execution_success`, `latency_threshold` (score 1 up to the target, then linear decay to 0 at `max_ms`) and `tool_usage` (required / forbidden tools, optional order, max calls).
+- Expected values come from `params.expected` (a constant) or `params.expected_from: "metadata.<key>"`, which reads per execution from metadata the SDK sets. One suite can therefore grade executions with different inputs.
+- The model-based evaluator is `llm_judge` with a rubric. It runs through the provider abstraction on redacted payloads, and only if the tenant allows that provider. Judged content is wrapped in delimited data sections, and the docs and UI state that the evaluated content can influence the judge (prompt injection). Results are stored with `kind = model_based`, the judge provider/model and the prompt version. They are shown with a distinct badge and the caveat that this is a model's opinion, not an objective measurement. A judge running on `MockProvider` is labelled "mock judge".
+- A suite is a list of criteria. A run applies a suite to a set of executions and stores a `criteria_snapshot`, so later edits to the suite never change the meaning of old results. Run summaries report the deterministic and model-based weighted means separately, plus a pass rate, and never combine them. Comparisons are a diff of two runs, or a criterion over time (`/evaluations/trends`).
+- Once a suite has runs, it is archived instead of deleted.
+
+## 7. Alerts
+
+A rule has a metric (`failure_rate`, `avg_latency_ms`, `p95_latency_ms`, `cost_usd`, `consecutive_failures`), a comparator, a threshold, a window, an optional agent scope, `min_executions` and a cooldown. Celery beat evaluates enabled rules every minute: it lists tenants through the auth role, then evaluates each tenant's rules in that tenant's own tenant-scoped transaction. The evaluation logic is a pure function over aggregated metrics. Transitions are conditional (`UPDATE alert_rules SET state = 'triggered' WHERE id = ? AND state = 'ok' RETURNING id`), and the `alert_events` row is inserted in the same transaction only when a row is returned, so overlapping runs never double-fire. v1 notifications are in-app: the alert history page and an unread badge. `notification_status` records delivery state so that webhook channels (stretch) can be added without a schema change.
+
+## 8. Technology decisions and trade-offs
+
+| # | Decision | Alternatives | Why / cost |
+| - | - | - | - |
+| T1 | Modular monolith + one worker | Microservices | One codebase, no duplicated logic, simple local stack. Cost: scaling is per process, not per module. |
+| T2 | Celery + Redis; each task runs its coroutine with `asyncio.run`, building its own NullPool engine and provider clients inside the coroutine and disposing them in `finally` | arq (maintenance mode), Dramatiq, Taskiq | Celery is the requested, battle-tested option and includes beat. Cost: a sync/async bridge, contained in `worker/` and covered by a test that runs two tasks back to back in one process. Tasks take IDs only, `task_ignore_result=True`, JSON serializer, args hidden from logs. |
+| T3 | PostgreSQL for traces and analytics | ClickHouse / TimescaleDB | One datastore, transactions, RLS. Cost: analytics slow down at very high span volume. Later: monthly partitioning of `spans` on the parent execution's `created_at` (copied onto the span, included in the unique key), and rollups. |
+| T4 | Payloads (inputs, outputs, error messages, stack traces) encrypted at rest with per-tenant keys | Plain JSONB | Traces are assumed confidential. Cost: no SQL search inside payloads; redacted metadata and attributes remain queryable. |
+| T5 | Postgres Row-Level Security in addition to service-level tenant filters | Service filters only | Defence in depth against a forgotten `WHERE tenant_id`. Cost: a per-transaction `set_config` and three DB roles. RLS does not protect against SQL injection (injected SQL can call `set_config`); parameterised queries do. |
+| T6 | Synchronous ingestion write (batched upsert) | Queue first, write later | Simpler, with read-your-writes in the UI. Revisit with a queue if p95 ingestion latency exceeds 250 ms. |
+| T7 | Client-supplied `trace_id`/`span_id`, server-generated row IDs, idempotent upserts | Server-assigned everything | The SDK retries safely and never blocks on a round trip; server-side IDs avoid cross-tenant collisions on primary keys. |
+| T8 | `uv` for the Python env and a hash-pinned lockfile, npm for the frontend | pip-tools, poetry, pnpm | Fast and reproducible. `uv` must be installed locally (not present yet). |
+| T9 | JWT access token (15 min, no role claim) + rotating opaque refresh token in an httpOnly cookie | Server sessions only | Stateless auth on the hot path. The role is read from the DB per request (cached), and revocation goes through refresh families and `token_version`. |
+
+## 9. Technical risks
+
+| Risk | Impact | Mitigation |
+| - | - | - |
+| Scope is very large | Unfinished modules presented as done | Phase gates, stretch list, automated final-flow test, README lists only validated features. |
+| Redaction false negatives | Secrets persisted | Layered detection, encryption at rest, SDK-side redaction, corpus tests (incl. secrets cut at the truncation boundary). Residual risk documented. |
+| RLS misconfiguration | Isolation silently bypassed | Non-owner app role, `FORCE ROW LEVEL SECURITY`, `NULLIF(current_setting(..., true), '')` predicates. Tests: no tenant set returns zero rows; two commits in one service call stay scoped; cross-tenant attempts on every resource. |
+| Async SQLAlchemy inside Celery | Event-loop / pool bugs | Per-task engine and clients, back-to-back task test. |
+| Price data drift | Wrong cost estimates | Versioned prices, prefix matching, "estimated" labels, unknown models flagged. |
+| SDK loses events | Incomplete traces | Bounded queue, per-item results, create item repeated per batch, `flush()`, dropped counters; documented as best-effort. Abandoned executions surface as FAILED. |
+| One tenant overloads shared resources | Degraded service for all | Rate limits, analytics concurrency limits, statement timeouts, runtime quotas. |
+| Demo data mixed with real data | Misleading metrics | Server-set `origin`, demo only in `is_demo` tenants, default filters, banner. |

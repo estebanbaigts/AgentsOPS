@@ -1,0 +1,42 @@
+# AgentOps
+
+Version française : [README.md](README.md)
+
+AgentOps is an observability, evaluation and reliability platform for AI agents. It records traces of every LLM call and tool call, tracks tokens and cost, analyses failures, runs evaluations and fires alerts. A Python SDK instruments your own agents.
+
+## Status
+
+Phase 1 (architecture) is under review, and no application code exists yet. This section lists only what is implemented and validated, and it is updated at the end of each phase.
+
+| Area | State |
+| - | - |
+| Architecture and design docs | Reviewed (3-lens design review, 77 findings resolved), awaiting approval |
+| Backend, SDK, frontend, infra | Not started |
+
+## Documentation
+
+- [Architecture and product spec](docs/en/architecture.md)
+- [Database schema](docs/en/database-schema.md)
+- [API contract](docs/en/api-contract.md)
+- [Python SDK design](docs/en/sdk-design.md)
+- [Security and threat model](docs/en/security-model.md)
+- [Phase 1 architecture review](docs/en/reviews/phase-1-architecture-review.md)
+- [Roadmap](docs/en/roadmap.md)
+- [Development log](docs/en/DEVLOG.md)
+
+## Open decisions
+
+Approving Phase 1 approves the default chosen for each of these:
+
+1. Python tooling: `uv`, with a hash-pinned lockfile. It is not installed on the dev machine yet and would be installed with `brew install uv`.
+2. Task queue: Celery, with an `asyncio.run` bridge for each task. The alternative, arq, is in maintenance mode.
+3. Stale SDK execution timeout: 30 minutes without a new span → FAILED (`abandoned`).
+4. v1 notifications: in-app only. Webhooks are in the stretch list.
+5. Scope line: the [stretch list](docs/en/roadmap.md#stretch-only-after-the-final-flow-passes) is built only after the end-to-end final flow passes.
+6. Default retention: 30 days per tenant, configurable from 1 to 3650.
+
+## Planned stack
+
+- Backend: Python 3.12, FastAPI, Pydantic v2, SQLAlchemy 2 (async), PostgreSQL 16, Redis 7, Celery, Alembic, pytest.
+- Frontend: React, TypeScript, Vite, Tailwind CSS, Recharts.
+- Infra: Docker Compose, Caddy (TLS), structured JSON logs, an OpenTelemetry-compatible trace model.
