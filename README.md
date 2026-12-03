@@ -1,0 +1,42 @@
+# AgentOps
+
+English version: [README.en.md](README.en.md)
+
+AgentOps est une plateforme d'observabilité, d'évaluation et de fiabilité pour agents IA. Elle enregistre les traces de chaque appel LLM et de chaque appel d'outil, suit les tokens et les coûts, analyse les échecs, lance des évaluations et déclenche des alertes. Un SDK Python instrumente vos propres agents.
+
+## État
+
+La phase 1 (architecture) est en revue, et aucun code applicatif n'existe encore. Cette section ne liste que ce qui est implémenté et validé, et elle est mise à jour à la fin de chaque phase.
+
+| Domaine | État |
+| - | - |
+| Architecture et documents de conception | Revus (revue de conception sous 3 angles, 77 constats résolus), en attente d'approbation |
+| Backend, SDK, frontend, infra | Non démarré |
+
+## Documentation
+
+- [Architecture et spécification produit](docs/architecture.md)
+- [Schéma de base de données](docs/database-schema.md)
+- [Contrat d'API](docs/api-contract.md)
+- [Conception du SDK Python](docs/sdk-design.md)
+- [Sécurité et modèle de menaces](docs/security-model.md)
+- [Revue d'architecture de la phase 1](docs/reviews/phase-1-architecture-review.md)
+- [Feuille de route](docs/roadmap.md)
+- [Journal de développement](docs/DEVLOG.md)
+
+## Décisions ouvertes
+
+Approuver la phase 1 revient à approuver l'option par défaut retenue pour chacun de ces points :
+
+1. Outillage Python : `uv`, avec un lockfile épinglé par hash. Il n'est pas encore installé sur la machine de dev et s'installerait avec `brew install uv`.
+2. File de tâches : Celery, avec un pont `asyncio.run` pour chaque tâche. L'alternative, arq, est en mode maintenance.
+3. Délai d'expiration des exécutions SDK inactives : 30 minutes sans nouveau span → FAILED (`abandoned`).
+4. Notifications v1 : dans l'application uniquement. Les webhooks font partie des extensions.
+5. Limite du périmètre : la [liste des extensions](docs/roadmap.md#extensions-uniquement-après-validation-du-parcours-final) n'est construite qu'après validation du parcours final de bout en bout.
+6. Rétention par défaut : 30 jours par tenant, configurable de 1 à 3650.
+
+## Stack prévue
+
+- Backend : Python 3.12, FastAPI, Pydantic v2, SQLAlchemy 2 (async), PostgreSQL 16, Redis 7, Celery, Alembic, pytest.
+- Frontend : React, TypeScript, Vite, Tailwind CSS, Recharts.
+- Infra : Docker Compose, Caddy (TLS), logs JSON structurés, un modèle de traces compatible OpenTelemetry.

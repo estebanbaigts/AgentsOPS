@@ -1,0 +1,259 @@
+# AgentOps : spécification produit et architecture système
+
+Statut : phase 1, révisée après la revue d'architecture (voir [reviews/phase-1-architecture-review.md](reviews/phase-1-architecture-review.md)) et en attente de validation. Rien de ce qui est décrit ici n'est encore implémenté.
+
+## 1. Spécification produit
+
+AgentOps est une plateforme d'observabilité et de fiabilité pour agents IA. Elle répond à quatre questions d'une équipe d'ingénierie :
+
+1. Qu'a fait mon agent ? La trace complète d'une exécution : appels LLM, appels d'outils, décisions, nouvelles tentatives et erreurs, avec la structure parent/enfant et les temps.
+2. Combien cela a-t-il coûté ? Les tokens et le coût estimé en USD par appel, par exécution, par agent et par modèle, dans le temps.
+3. Où et pourquoi cela échoue-t-il ? La répartition des erreurs, les étapes en échec, les stack traces, les latences aberrantes et des alertes sur seuils.
+4. Est-ce que cela s'améliore ou se dégrade ? Des évaluations (tests déterministes et jugements par modèle clairement étiquetés) comparées entre exécutions et dans le temps.
+
+### Personas
+
+| Persona | Besoins |
+| - | - |
+| Développeur d'agent | Instrumenter un agent en quelques lignes de SDK, déboguer pas à pas une exécution en échec. |
+| Responsable d'équipe / SRE | Tableaux de bord, alertes sur le taux d'échec, la latence ou le coût, historique des incidents. |
+| Administrateur de l'organisation | Utilisateurs, rôles, clés d'API, politique de rétention et de masquage. |
+
+### Sources de données (origines)
+
+Chaque exécution porte une `origin` explicite, affichée dans l'interface et filtrable partout. C'est le serveur qui fixe l'origine ; il ne l'accepte jamais d'un client.
+
+| Origine | Produite par | Signification |
+| - | - | - |
+| `sdk` | API d'ingestion (SDK ou appels directs) | Exécutions des agents du client. Toutes les routes d'ingestion imposent cette valeur. |
+| `runtime` | Moteur d'exécution (runtime) AgentOps | Workflows déclaratifs côté serveur (aucun code arbitraire). |
+| `demo` | Moteur de simulation déterministe | Données synthétiques, écrites uniquement dans un tenant marqué `is_demo`. Dans ce tenant, l'interface affiche en permanence un bandeau « Données de démo » et un badge d'origine sur chaque exécution. |
+
+### Critère d'acceptation : le parcours final
+
+La v1 est terminée quand un test de bout en bout automatisé, lancé contre `docker compose`, réussit ces étapes dans l'ordre :
+
+1. Démarrer la stack.
+2. Créer un compte.
+3. Enregistrer un agent.
+4. Instrumenter un script avec le SDK.
+5. Lancer un workflow du moteur d'exécution.
+6. Inspecter l'arbre de trace et chaque span.
+7. Lire les tokens, la latence et le coût.
+8. Lancer une suite d'évaluation.
+9. Retrouver les exécutions en échec.
+10. Créer une règle d'alerte et la voir se déclencher.
+
+Le tableau « Statut » du README ne mentionne une fonctionnalité qu'une fois celle-ci validée.
+
+### Hors périmètre de la v1 (explicitement)
+
+- L'exécution sur le serveur de code fourni par l'utilisateur.
+- L'instrumentation automatique de frameworks d'agents quelconques (voir [sdk-design.md](sdk-design.md) pour ce qui est automatique et ce qui est explicite).
+- La recherche dans les payloads chiffrés (compromis T4).
+- L'envoi d'e-mails, le SSO/SAML, la facturation.
+- Les éléments de la liste des extensions de la feuille de route (notifications par webhook, export OTLP, wrappers de clients dans le SDK, règles de masquage par regex définies par le tenant, analyse du chemin critique).
+
+## 2. Architecture système
+
+Le système est un monolithe modulaire accompagné d'un processus worker, sans microservices. L'image de l'API et celle du worker sont construites à partir du même code : la logique métier n'existe qu'à un seul endroit.
+
+```mermaid
+flowchart LR
+  subgraph Client side
+    SDK[Python SDK<br/>agentops]
+    UI[Web UI<br/>React + Vite]
+  end
+
+  subgraph Edge
+    PROXY[Caddy<br/>TLS termination]
+  end
+
+  subgraph AgentOps backend - one codebase
+    API[FastAPI app<br/>api/v1 routers]
+    SEC[Security layer<br/>authn, authz, redaction,<br/>encryption, rate limit, audit]
+    SVC[Service layer<br/>agents, executions, ingestion,<br/>analytics, evaluations, alerts]
+    RT[Execution runtime<br/>declarative workflows]
+    PROV[LLM providers<br/>openai, anthropic, mock]
+    WK[Celery worker + beat<br/>runtime runs, evaluations,<br/>alert eval, reapers, retention]
+  end
+
+  subgraph Data - private network only
+    PG[(PostgreSQL 16<br/>RLS enabled)]
+    RD[(Redis 7<br/>broker, rate limits, caches)]
+  end
+
+  SDK ==>|HTTPS + API key| PROXY
+  UI ==>|HTTPS + JWT| PROXY
+  PROXY ==> API
+  API ==> SEC ==> SVC
+  SVC ==> PG
+  SVC ==>|enqueue ids only| RD
+  WK ==>|consume| RD
+  WK ==> SVC
+  SVC ==> RT ==> PROV
+  SEC ==> RD
+```
+
+### Organisation des modules du backend
+
+```
+backend/src/agentops_server/
+  core/          config (pydantic-settings), logs (structlog JSON), erreurs, ids, horloge
+  db/            engines (rôles app + auth), session scopée au tenant, modèle de base, migrations alembic
+  security/      mots de passe (argon2id), jetons (JWT + rotation des refresh), api_keys,
+                 crypto (chiffrement par enveloppe), redaction/, rate_limit, audit, rbac
+  domain/        logique pure, sans I/O : machine à états des exécutions, règles de fusion des spans,
+                 calcul des coûts, évaluateurs, évaluation des règles d'alerte, construction de l'arbre de trace
+  modules/
+    auth/        inscription, connexion, refresh, invitations
+    tenants/     membres, rôles, paramètres (rétention, masquage, fournisseurs autorisés)
+    agents/
+    executions/  exécutions + spans (traces), ingestion
+    llm/         abstraction des fournisseurs + tarifs
+    runtime/     définitions de workflows, runner (timeouts, nouvelles tentatives, annulation)
+    analytics/
+    evaluations/
+    alerts/
+    demo/        moteur de simulation déterministe
+  worker/        app celery, wrappers de tâches (minces : appellent les services), planning beat
+  cli.py         commandes d'exploitation (seed de démo, rotation des clés)
+  main.py        factory de l'app, middlewares, gestionnaires d'exceptions
+```
+
+Règles :
+- Les routers ne font que du HTTP : ils parsent, autorisent via une dépendance, appellent un service et mettent en forme la réponse.
+- Les services portent les transactions et l'orchestration. Ils reçoivent un `TenantContext` et ne lisent jamais le tenant dans le payload.
+- Les fonctions du domaine sont pures et concentrent l'essentiel des tests unitaires.
+- Les tâches Celery sont de simples wrappers. Elles ne reçoivent que des IDs, ouvrent une session scopée au tenant et appellent les mêmes services que l'API.
+
+### Cycle de vie d'une requête
+
+1. Caddy termine le TLS et transmet à uvicorn, dont le paramètre `forwarded_allow_ips` ne fait confiance qu'au proxy.
+2. Middlewares : ID de requête, limite de taille du corps, limitation de débit avant authentification par IP cliente, et journal d'accès structuré (masqué, sans les valeurs de la query string).
+3. La dépendance d'authentification résout le principal (JWT utilisateur ou clé d'API) via le rôle auth (voir [security-model.md](security-model.md#rôles-de-base-de-données-et-sécurité-au-niveau-des-lignes)), puis charge le rôle courant de l'appelant depuis `memberships` (cache Redis court, invalidé à chaque changement). Le JWT ne contient aucun rôle.
+4. Limitation de débit par principal (Redis).
+5. La session de base scopée au tenant fixe `app.tenant_id` avec `set_config(..., true)` au début de chaque transaction (hook SQLAlchemy `after_begin`, paramètres liés), si bien que la RLS s'applique même quand un service committe plusieurs fois. Les connexions sont réinitialisées à leur retour dans le pool.
+6. Le service s'exécute. Un gestionnaire d'exceptions unique traduit les erreurs du domaine en réponses problem RFC 7807.
+
+## 3. Modèle d'exécution et de traçage
+
+- Une exécution correspond à une trace. Le client fournit le `trace_id` (32 caractères hexadécimaux en minuscules, format W3C trace-context) et le serveur génère l'`id` de l'exécution. La clé d'idempotence est `(tenant_id, trace_id)`.
+- Chaque opération enregistrée est un span (`span_id`, 16 caractères hexadécimaux, unique dans son exécution) avec un `parent_span_id` facultatif, un `kind`, des horodatages de début et de fin et un statut. Les événements ponctuels, comme une décision ou un avis de nouvelle tentative, sont des spans dont la fin est égale au début.
+- Les types de span sont `llm_call`, `tool_call`, `agent_decision`, `retry`, `error` et `custom`. L'exécution elle-même est la racine de l'arbre de trace : les spans sans parent, ou dont le parent est inconnu, s'y rattachent. Il n'existe pas de span de type `execution`, donc une trace n'a jamais zéro ni deux racines.
+- La paire `tool_call` / `tool_result` du SDK donne un seul span : l'appel l'ouvre et le résultat le ferme.
+- Les IDs et les noms d'attributs suivent OpenTelemetry (IDs W3C, conventions sémantiques GenAI comme `gen_ai.system`, `gen_ai.request.model`, `gen_ai.usage.input_tokens`). Un export OTLP pourra ainsi être ajouté plus tard sans migration de données (extension).
+
+### Machine à états d'une exécution
+
+```
+PENDING ──▶ RUNNING ──▶ COMPLETED
+   │           ├──────▶ FAILED      (erreur, timeout, tentatives épuisées, abandon)
+   │           └──────▶ CANCELLED
+   └────────────────────▶ CANCELLED
+```
+
+| Origine | De → Vers | Acteur |
+| - | - | - |
+| sdk | (création) → RUNNING | élément de création de `POST /executions` ou `/ingest` ; `started_at` fourni par le client |
+| sdk | RUNNING → COMPLETED / FAILED / CANCELLED | élément de clôture (`/complete` ou `/ingest`) |
+| sdk | RUNNING → FAILED (`error_type = abandoned`) | tâche de nettoyage (reaper) : aucun nouveau span pendant `AGENTOPS_SDK_STALE_TIMEOUT_MIN` (30 par défaut) |
+| runtime | (création) → PENDING | `POST /workflows/{id}/runs` |
+| runtime | PENDING → RUNNING | worker, `UPDATE ... WHERE status = 'PENDING' RETURNING id` (sort si 0 ligne, donc une tâche relivrée ne s'exécute jamais deux fois) |
+| runtime | RUNNING → COMPLETED / FAILED | worker ; FAILED avec `error_type = deadline_exceeded` venant de `asyncio.timeout` ou de la tâche de nettoyage |
+| runtime | PENDING / RUNNING → CANCELLED | `POST /executions/{id}/cancel` ; le runner relit le statut avant chaque étape et s'arrête |
+| toutes | PENDING → remise en file | tâche de nettoyage, pour les exécutions runtime encore en PENDING après 5 min (mise en file perdue) |
+
+Les états terminaux sont définitifs. Chaque transition est un `UPDATE ... WHERE status = <expected>` conditionnel. Rejouer la même transition terminale ne fait rien (idempotence), et demander un autre statut terminal renvoie un 409. Les spans qui arrivent après la fin d'une exécution sont stockés, puisqu'ils ont bien eu lieu, mais ne modifient jamais son statut.
+
+### Sémantique de l'ingestion
+
+Le contrat complet se trouve dans [api-contract.md](api-contract.md#ingestion). En résumé :
+- `/ingest` traite chaque élément indépendamment et renvoie un résultat par élément. Les erreurs au niveau de la requête sont réservées aux problèmes d'authentification, de taille et de schéma de l'enveloppe.
+- Le SDK répète l'élément idempotent de création d'exécution dans chaque lot qui contient des spans ou la clôture de cette exécution. La perte d'un lot précédent ne laisse donc jamais de spans orphelins.
+- Les upserts de spans fusionnent les moitiés début et fin selon des règles fixes par colonne : les champs de début ne sont jamais écrasés et les champs de fin sont seulement complétés. Les nouvelles tentatives, les rejeux et une fin reçue avant le début sont donc tous sans risque.
+- Les totaux de l'exécution (tokens, coût) sont recalculés à partir de ses spans `llm_call`, dans la même transaction que chaque lot de spans et chaque clôture. Ils ne sont jamais incrémentés.
+- Le masquage s'applique aux valeurs complètes, avant la troncature et avant le chiffrement.
+
+### Moteur d'exécution (runtime) côté serveur
+
+Le moteur d'exécution n'exécute que des workflows déclaratifs. Le schéma de définition v1 est validé avec Pydantic et immuable pour une version donnée :
+
+```json
+{
+  "deadline_s": 120,
+  "input_schema": { "type": "object" },
+  "steps": [
+    { "id": "plan", "type": "llm", "provider": "mock", "model": "mock-small",
+      "prompt_template": "Plan research for: $query", "timeout_s": 30,
+      "retry": { "max_attempts": 3, "backoff_s": 1.0, "on": ["rate_limited", "timeout", "provider_error"] } },
+    { "id": "search", "type": "tool", "tool": "mock_search", "args": { "query": "$query" }, "timeout_s": 10 },
+    { "id": "check", "type": "branch",
+      "if": { "path": "steps.search.output.count", "equals": 0 }, "then": "fallback", "else": "summarize" }
+  ]
+}
+```
+
+- `prompt_template` et les arguments d'outil utilisent la substitution `string.Template` à partir de l'entrée de l'exécution et des sorties des étapes précédentes. Il n'y a ni langage d'expressions ni `eval`.
+- Les outils intégrés de la v1 sont `calculator` (arithmétique restreinte par AST), `json_extract`, `template` et `mock_search` (fixtures déterministes). Aucun outil n'accède au réseau.
+- `provider` est un nom pris dans la liste des fournisseurs configurés sur le serveur et doit figurer dans les `allowed_providers` du tenant. Les définitions ne peuvent contenir ni URL ni identifiants.
+- Chaque étape a un timeout et une politique de nouvelles tentatives (backoff exponentiel avec jitter, classes d'erreurs réessayables). Chaque tentative est un span avec son numéro `attempt`, et un span `retry` s'intercale entre deux tentatives. `asyncio.timeout(deadline_s)` impose l'échéance globale ; le `time_limit` de Celery (`deadline_s + 30`) ne sert que de filet de sécurité.
+- Les quotas par tenant sont vérifiés avant la mise en file puis de nouveau dans la tâche : exécutions runtime simultanées, tokens LLM par jour et coût estimé par jour.
+
+## 4. Suivi des LLM et des coûts
+
+- Le protocole `LLMProvider` est `async complete(request) -> LLMResponse`, avec un usage normalisé (`input_tokens`, `output_tokens`), la latence et des erreurs typées (`RateLimited`, `Timeout`, `ProviderError`, `InvalidRequest`).
+- Implémentations : `OpenAICompatibleProvider` (API chat completions ; renseigne `gen_ai.system` à partir de `AGENTOPS_OPENAI_COMPAT_SYSTEM`, `openai` par défaut), `AnthropicProvider` (Messages API) et `MockProvider` (déterministe à partir d'une graine ; utilisé dans les tests et la démo).
+- Les URL de base et les identifiants viennent uniquement de la configuration du serveur (environnement / coffre de secrets). Les tenants désignent les fournisseurs par leur nom. `tenants.allowed_providers` vaut `{mock}` par défaut, et l'activation d'un fournisseur externe est une action owner auditée.
+- Vocabulaire des fournisseurs : il existe une seule valeur canonique, égale à `gen_ai.system` (`openai`, `anthropic`, `mock`, ou le texte libre déclaré par un utilisateur du SDK). Les agents, les spans et les tarifs l'utilisent tous.
+- Le coût est calculé côté serveur à l'ingestion, à partir de la table versionnée `model_prices`. La recherche essaie d'abord une correspondance exacte `(provider, model)`, puis le plus long préfixe de `model_prices.model` (pour les IDs de modèles datés) ; à défaut, le modèle est considéré comme inconnu. Un prix calculé l'emporte toujours. Un `usage.cost_usd` déclaré par le client n'est utilisé que pour les modèles inconnus (`cost_source = client_reported`) ; sinon `cost_source = unknown_model` et `cost_usd = NULL`. Les tarifs sont des données de seed accompagnées d'une note de source datée, jamais des constantes dans le code, et l'interface présente tous les coûts comme *estimés*.
+
+## 5. Analytique
+
+Les agrégations sont des requêtes SQL sur `executions` et `spans`, passant par la session scopée au tenant. Définitions :
+- Taux de succès = COMPLETED / (COMPLETED + FAILED), calculé sur les seules exécutions terminées. Les alertes `failure_rate` utilisent le même dénominateur.
+- Au niveau des exécutions, un filtre par fournisseur ou modèle signifie « a au moins un span `llm_call` avec ce fournisseur ou ce modèle » (sous-requête `EXISTS`). Les métriques LLM (tokens, latence par appel, coût, taux d'erreur) filtrent directement les spans.
+- Le filtre d'origine exclut `demo` par défaut, sauf dans un tenant de démo, où il vaut `demo` par défaut.
+- Chaque somme de coûts est accompagnée de `unknown_cost_executions`, pour qu'un prix inconnu n'apparaisse jamais comme 0 $.
+- Les séries temporelles utilisent des intervalles `date_trunc` choisis selon la plage, et les percentiles utilisent `percentile_cont`.
+
+Garde-fous sur la base partagée : un `statement_timeout` de 10 s pour le rôle app (3 s via `SET LOCAL` sur les routes d'analytique), `idle_in_transaction_session_timeout`, une limite de concurrence par tenant sur l'analytique (Redis), et des plages d'analytique au niveau des spans plafonnées à 90 jours tant que les rollups n'existent pas.
+
+## 6. Évaluations
+
+- Les évaluateurs déterministes sont des fonctions pures dans `domain/evaluators` : `exact_match`, `contains`, `regex_match` (module Python `re` sur des motifs définis côté serveur et de longueur limitée, exécutés avec une limite de taille), `json_schema` (validation de sortie structurée), `execution_success`, `latency_threshold` (score de 1 jusqu'à la cible, puis décroissance linéaire jusqu'à 0 à `max_ms`) et `tool_usage` (outils requis ou interdits, ordre facultatif, nombre maximal d'appels).
+- Les valeurs attendues viennent de `params.expected` (une constante) ou de `params.expected_from: "metadata.<key>"`, qui lit, pour chaque exécution, les métadonnées posées par le SDK. Une même suite peut donc noter des exécutions aux entrées différentes.
+- L'évaluateur par modèle est `llm_judge`, avec une grille de critères. Il passe par l'abstraction des fournisseurs, sur des payloads masqués, et seulement si le tenant autorise ce fournisseur. Le contenu jugé est placé dans des sections de données délimitées, et la documentation comme l'interface indiquent que le contenu évalué peut influencer le juge (injection de prompt). Les résultats sont stockés avec `kind = model_based`, le fournisseur et le modèle du juge et la version du prompt. Ils s'affichent avec un badge distinct et la mise en garde qu'il s'agit de l'avis d'un modèle et non d'une mesure objective. Un juge qui tourne sur `MockProvider` est étiqueté « juge mock ».
+- Une suite est une liste de critères. Une exécution d'évaluation applique une suite à un ensemble d'exécutions et enregistre un `criteria_snapshot` : modifier la suite plus tard ne change pas le sens des anciens résultats. Les résumés de run donnent séparément la moyenne pondérée déterministe et la moyenne pondérée par modèle, plus un taux de réussite, sans jamais les combiner. Une comparaison est soit le diff de deux runs, soit un critère suivi dans le temps (`/evaluations/trends`).
+- Une suite qui a déjà des runs est archivée au lieu d'être supprimée.
+
+## 7. Alertes
+
+Une règle comporte une métrique (`failure_rate`, `avg_latency_ms`, `p95_latency_ms`, `cost_usd`, `consecutive_failures`), un comparateur, un seuil, une fenêtre, un périmètre d'agent facultatif, `min_executions` et un délai de carence. Celery beat évalue les règles actives chaque minute : il liste les tenants via le rôle auth, puis évalue les règles de chaque tenant dans une transaction scopée à ce tenant. La logique d'évaluation est une fonction pure appliquée à des métriques agrégées. Les transitions sont conditionnelles (`UPDATE alert_rules SET state = 'triggered' WHERE id = ? AND state = 'ok' RETURNING id`), et la ligne `alert_events` n'est insérée dans la même transaction que si une ligne est renvoyée ; deux évaluations qui se chevauchent ne déclenchent donc jamais deux fois. En v1, les notifications restent dans l'application : la page d'historique des alertes et un badge de non-lus. `notification_status` enregistre l'état de livraison, ce qui permettra d'ajouter des canaux webhook (extension) sans changer le schéma.
+
+## 8. Choix techniques et compromis
+
+| # | Décision | Alternatives | Raisons / coût |
+| - | - | - | - |
+| T1 | Monolithe modulaire + un worker | Microservices | Un seul code, pas de logique dupliquée, stack locale simple. Coût : on passe à l'échelle par processus, pas par module. |
+| T2 | Celery + Redis ; chaque tâche exécute sa coroutine avec `asyncio.run`, crée son propre engine NullPool et ses clients de fournisseurs dans la coroutine et les libère dans `finally` | arq (en maintenance), Dramatiq, Taskiq | Celery est l'option demandée, éprouvée, et inclut beat. Coût : un pont sync/async, confiné à `worker/` et couvert par un test qui lance deux tâches à la suite dans un même processus. Les tâches ne reçoivent que des IDs, `task_ignore_result=True`, sérialiseur JSON, arguments masqués dans les logs. |
+| T3 | PostgreSQL pour les traces et l'analytique | ClickHouse / TimescaleDB | Un seul stockage, des transactions, la RLS. Coût : l'analytique ralentit à très fort volume de spans. Plus tard : partitionnement mensuel de `spans` sur le `created_at` de l'exécution parente (copié sur le span et inclus dans la clé unique), et rollups. |
+| T4 | Payloads (entrées, sorties, messages d'erreur, stack traces) chiffrés au repos avec des clés par tenant | JSONB en clair | On considère les traces comme confidentielles. Coût : pas de recherche SQL dans les payloads ; les métadonnées et attributs masqués restent interrogeables. |
+| T5 | Row-Level Security de Postgres en plus des filtres par tenant dans les services | Filtres dans les services uniquement | Défense en profondeur contre un `WHERE tenant_id` oublié. Coût : un `set_config` par transaction et trois rôles de base. La RLS ne protège pas contre l'injection SQL (du SQL injecté peut appeler `set_config`) ; ce sont les requêtes paramétrées qui le font. |
+| T6 | Écriture synchrone à l'ingestion (upsert par lot) | File d'abord, écriture ensuite | Plus simple, et l'interface relit immédiatement ce qui vient d'être écrit. À revoir avec une file si le p95 de latence d'ingestion dépasse 250 ms. |
+| T7 | `trace_id`/`span_id` fournis par le client, IDs de ligne générés par le serveur, upserts idempotents | Tout attribué par le serveur | Le SDK peut réessayer sans risque et n'attend jamais d'aller-retour ; les IDs côté serveur évitent les collisions de clés primaires entre tenants. |
+| T8 | `uv` pour l'environnement Python avec un lockfile épinglé par hash, npm pour le frontend | pip-tools, poetry, pnpm | Rapide et reproductible. `uv` doit être installé en local (il ne l'est pas encore). |
+| T9 | Jeton d'accès JWT (15 min, sans claim de rôle) + jeton de rafraîchissement opaque à rotation dans un cookie httpOnly | Sessions serveur uniquement | Authentification sans état sur le chemin critique. Le rôle est lu en base à chaque requête (avec cache), et la révocation passe par les familles de refresh et `token_version`. |
+
+## 9. Risques techniques
+
+| Risque | Impact | Mesure d'atténuation |
+| - | - | - |
+| Périmètre très large | Modules inachevés présentés comme terminés | Jalons par phase, liste des extensions, test automatisé du parcours final, README qui ne liste que les fonctionnalités validées. |
+| Faux négatifs du masquage | Secrets persistés | Détection en plusieurs couches, chiffrement au repos, masquage côté SDK, tests sur corpus (y compris des secrets coupés à la limite de troncature). Risque résiduel documenté. |
+| Mauvaise configuration de la RLS | Isolation contournée sans que personne ne le voie | Rôle app non propriétaire, `FORCE ROW LEVEL SECURITY`, prédicats `NULLIF(current_setting(..., true), '')`. Tests : sans tenant fixé, zéro ligne ; deux commits dans un même appel de service restent scopés ; tentatives inter-tenants sur chaque ressource. |
+| SQLAlchemy async dans Celery | Bugs de boucle d'événements ou de pool | Engine et clients par tâche, test de deux tâches à la suite. |
+| Dérive des données de tarifs | Estimations de coût fausses | Tarifs versionnés, correspondance par préfixe, mention « estimé », modèles inconnus signalés. |
+| Pertes d'événements dans le SDK | Traces incomplètes | File bornée, résultats par élément, élément de création répété dans chaque lot, `flush()`, compteurs d'événements perdus ; documenté comme « au mieux ». Les exécutions abandonnées apparaissent en FAILED. |
+| Un tenant surcharge les ressources partagées | Service dégradé pour tous | Limitation de débit, limites de concurrence sur l'analytique, timeouts de requêtes, quotas du moteur d'exécution. |
+| Données de démo mélangées aux données réelles | Métriques trompeuses | `origin` fixée par le serveur, démo réservée aux tenants `is_demo`, filtres par défaut, bandeau. |
