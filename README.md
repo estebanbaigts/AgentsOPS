@@ -6,12 +6,14 @@ AgentOps est une plateforme d'observabilité, d'évaluation et de fiabilité pou
 
 ## État
 
-La phase 1 (architecture) est en revue, et aucun code applicatif n'existe encore. Cette section ne liste que ce qui est implémenté et validé, et elle est mise à jour à la fin de chaque phase.
+La phase 1 (architecture) est approuvée. La phase 2 (fondations du backend) est en cours. Cette section ne liste que ce qui est implémenté et validé, et elle est mise à jour à la fin de chaque phase.
 
 | Domaine | État |
 | - | - |
-| Architecture et documents de conception | Revus (revue de conception sous 3 angles, 77 constats résolus), en attente d'approbation |
-| Backend, SDK, frontend, infra | Non démarré |
+| Architecture et documents de conception | Approuvés (revue de conception sous 3 angles, 77 constats résolus) |
+| Backend : outillage, cœur, base de données avec RLS, primitives de sécurité, masquage, journalisation | Implémenté et testé (314 tests, 92 % de couverture) |
+| Backend : authentification, tenants, agents, exécutions | Non démarré |
+| SDK, frontend, infra | Non démarré |
 
 ## Documentation
 
@@ -26,9 +28,9 @@ La phase 1 (architecture) est en revue, et aucun code applicatif n'existe encore
 
 ## Décisions ouvertes
 
-Approuver la phase 1 revient à approuver l'option par défaut retenue pour chacun de ces points :
+Ces options par défaut ont été approuvées avec la phase 1 :
 
-1. Outillage Python : `uv`, avec un lockfile épinglé par hash. Il n'est pas encore installé sur la machine de dev et s'installerait avec `brew install uv`.
+1. Outillage Python : `uv`, avec un lockfile épinglé par hash, installé avec `brew install uv`.
 2. File de tâches : Celery, avec un pont `asyncio.run` pour chaque tâche. L'alternative, arq, est en mode maintenance.
 3. Délai d'expiration des exécutions SDK inactives : 30 minutes sans nouveau span → FAILED (`abandoned`).
 4. Notifications v1 : dans l'application uniquement. Les webhooks font partie des extensions.

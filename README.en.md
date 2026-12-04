@@ -6,12 +6,14 @@ AgentOps is an observability, evaluation and reliability platform for AI agents.
 
 ## Status
 
-Phase 1 (architecture) is under review, and no application code exists yet. This section lists only what is implemented and validated, and it is updated at the end of each phase.
+Phase 1 (architecture) is approved. Phase 2 (backend foundation) is in progress. This section lists only what is implemented and validated, and it is updated at the end of each phase.
 
 | Area | State |
 | - | - |
-| Architecture and design docs | Reviewed (3-lens design review, 77 findings resolved), awaiting approval |
-| Backend, SDK, frontend, infra | Not started |
+| Architecture and design docs | Approved (3-lens design review, 77 findings resolved) |
+| Backend: tooling, core, database with RLS, security primitives, redaction, logging | Implemented and tested (314 tests, 92% coverage) |
+| Backend: authentication, tenants, agents, executions | Not started |
+| SDK, frontend, infra | Not started |
 
 ## Documentation
 
@@ -26,9 +28,9 @@ Phase 1 (architecture) is under review, and no application code exists yet. This
 
 ## Open decisions
 
-Approving Phase 1 approves the default chosen for each of these:
+These defaults were approved with Phase 1:
 
-1. Python tooling: `uv`, with a hash-pinned lockfile. It is not installed on the dev machine yet and would be installed with `brew install uv`.
+1. Python tooling: `uv`, with a hash-pinned lockfile, installed with `brew install uv`.
 2. Task queue: Celery, with an `asyncio.run` bridge for each task. The alternative, arq, is in maintenance mode.
 3. Stale SDK execution timeout: 30 minutes without a new span → FAILED (`abandoned`).
 4. v1 notifications: in-app only. Webhooks are in the stretch list.
