@@ -19,6 +19,8 @@ from agentops_server.core.middleware import (
     RequestIdMiddleware,
 )
 from agentops_server.db.database import Database
+from agentops_server.modules.api_keys.router import router as api_keys_router
+from agentops_server.modules.auth.router import router as auth_router
 from agentops_server.security.rate_limit import PreAuthRateLimitMiddleware, RateLimiter
 
 API_PREFIX = "/api/v1"
@@ -83,4 +85,6 @@ def create_app(settings: Settings | None = None, clock: Clock = utc_now) -> Fast
         return {"status": "ok"}
 
     app.include_router(health)
+    app.include_router(auth_router, prefix=API_PREFIX)
+    app.include_router(api_keys_router, prefix=API_PREFIX)
     return app
