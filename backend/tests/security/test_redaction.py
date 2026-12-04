@@ -525,10 +525,19 @@ def test_secret_cut_by_truncation_is_redacted_first() -> None:
     ],
 )
 def test_performance_on_one_mib_strings(fragment: str, phones: bool) -> None:
-    text = fragment * (1024 * 1024 // len(fragment))
-    start = time.perf_counter()
-    redact({"payload": text}, RedactionConfig(redact_phones=phones))
-    assert time.perf_counter() - start < 2.0
+    config = RedactionConfig(redact_phones=phones)
+
+    def timed(size: int) -> float:
+        text = fragment * (size // len(fragment))
+        start = time.perf_counter()
+        redact({"payload": text}, config)
+        return time.perf_counter() - start
+
+    small, big = timed(256 * 1024), timed(1024 * 1024)
+    # Four times the input must cost about four times as much; a backtracking regex costs far
+    # more. The ratio holds under coverage tracing, unlike a fixed time budget.
+    assert big < 6 * small + 0.05
+    assert big < 10.0
 
 
 def test_truncate_performance_on_many_strings() -> None:
