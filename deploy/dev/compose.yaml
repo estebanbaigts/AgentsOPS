@@ -1,0 +1,26 @@
+# Local development services. Ports are bound to 127.0.0.1 only.
+# Copy .env.example to .env and fill in the passwords first.
+name: agentops-dev
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_SUPERUSER_PASSWORD:?set in deploy/dev/.env}
+      AGENTOPS_MIGRATOR_DB_PASSWORD: ${AGENTOPS_MIGRATOR_DB_PASSWORD:?set in deploy/dev/.env}
+      AGENTOPS_APP_DB_PASSWORD: ${AGENTOPS_APP_DB_PASSWORD:?set in deploy/dev/.env}
+      AGENTOPS_AUTH_DB_PASSWORD: ${AGENTOPS_AUTH_DB_PASSWORD:?set in deploy/dev/.env}
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./postgres-init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "postgres"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+volumes:
+  postgres-data:
