@@ -7,7 +7,7 @@ The database is PostgreSQL 16. The server generates every primary key as a time-
 - Tenant-owned tables have `tenant_id uuid NOT NULL REFERENCES tenants ON DELETE CASCADE`, `UNIQUE (tenant_id, id)`, `ENABLE` and `FORCE ROW LEVEL SECURITY`, and explicit per-command policies that use the expression `NULLIF(current_setting('app.tenant_id', true), '')::uuid` (written `:tenant` below). When no tenant is set, the policies match zero rows and do not raise an error.
 - References between tenant-owned rows use composite foreign keys `(tenant_id, x_id) → (tenant_id, id)`, so a row can never point at another tenant's row. Tables do not store arrays of IDs.
 - Roles (details in [security-model.md](security-model.md#database-roles-and-row-level-security)):
-  - `agentops_migrator`: owns all objects, runs Alembic and operator CLI jobs. Never used by the API or worker at runtime.
+  - `agentops_migrator`: owns all objects, `BYPASSRLS`, runs Alembic and operator CLI jobs. Never used by the API or worker at runtime.
   - `agentops_app`: runtime role for tenant data. Subject to RLS. No access to credential columns or to identity tables beyond what is listed.
   - `agentops_auth`: runtime role for pre-tenant lookups. It has `BYPASSRLS`, but its grants cover only identity tables (`users`, `memberships`, `invitations`, `refresh_tokens`, `api_keys`), `INSERT` on `audit_logs`, and `SELECT (id, is_demo, retention_days, deleted_at)` on `tenants`. No grant on any trace, evaluation, alert or key table.
 - `agentops_app` runs with `ALTER ROLE agentops_app SET statement_timeout = '10s'` and `idle_in_transaction_session_timeout = '30s'`.

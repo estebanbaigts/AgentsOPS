@@ -8,6 +8,7 @@ from pydantic import BaseModel
 from agentops_server.core.config import Settings
 from agentops_server.core.errors import NotFoundError
 from agentops_server.main import create_app
+from tests.conftest import DUMMY_URL
 
 
 class _Payload(BaseModel):
@@ -15,7 +16,9 @@ class _Payload(BaseModel):
 
 
 def _app() -> FastAPI:
-    app = create_app(Settings(max_body_bytes=2048))
+    app = create_app(
+        Settings(max_body_bytes=2048, database_url=DUMMY_URL, database_auth_url=DUMMY_URL)
+    )
 
     @app.post("/test/echo")
     async def echo(payload: _Payload) -> dict[str, int]:
@@ -103,3 +106,10 @@ async def test_streamed_body_over_limit_rejected(client: AsyncClient) -> None:
 
     response = await client.post("/test/echo", content=chunks())
     assert response.status_code == 413
+
+
+async def test_readyz_reports_unavailable_database(client: AsyncClient) -> None:
+    response = await client.get("/api/v1/readyz")
+    assert response.status_code == 503
+    assert response.json()["type"] == "https://agentops.dev/errors/not_ready"
+    assert "nobody" not in response.text
