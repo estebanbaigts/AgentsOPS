@@ -72,5 +72,5 @@ async def admin(migrator_engine: AsyncEngine) -> AsyncIterator[AsyncConnection]:
     async with migrator_engine.connect() as connection:
         yield connection
         await connection.rollback()
-        await connection.execute(text("TRUNCATE tenants CASCADE"))
+        await connection.execute(text("TRUNCATE users, audit_logs, tenants CASCADE"))
         await connection.commit()

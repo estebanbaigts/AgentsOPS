@@ -107,7 +107,7 @@ async def test_auth_role_column_grants(database: Database, two_tenants: tuple[UU
         assert len(ids) == 2
     async with database.auth_session() as session:
         with pytest.raises(DBAPIError, match="permission denied"):
-            await session.execute(text("SELECT name FROM tenants"))
+            await session.execute(text("SELECT redaction_config FROM tenants"))
 
 
 async def test_rls_helper_blocks_cross_tenant_writes(
