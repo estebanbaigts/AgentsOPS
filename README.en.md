@@ -12,7 +12,8 @@ Phase 1 (architecture) is approved. Phase 2 (backend foundation) is in progress.
 | - | - |
 | Architecture and design docs | Approved (3-lens design review, 77 findings resolved) |
 | Backend: tooling, core, database with RLS, security primitives, redaction, logging | Implemented and tested (314 tests, 92% coverage) |
-| Backend: authentication, tenants, agents, executions | Not started |
+| Backend: authentication and API keys | Implemented and tested (479 tests, 93% coverage) |
+| Backend: tenants (invitations, members, RBAC), agents, executions | Not started |
 | SDK, frontend, infra | Not started |
 
 ## Documentation
@@ -23,6 +24,7 @@ Phase 1 (architecture) is approved. Phase 2 (backend foundation) is in progress.
 - [Python SDK design](docs/en/sdk-design.md)
 - [Security and threat model](docs/en/security-model.md)
 - [Phase 1 architecture review](docs/en/reviews/phase-1-architecture-review.md)
+- [Phase 2 security review](docs/en/reviews/phase-2-security-review.md)
 - [Roadmap](docs/en/roadmap.md)
 - [Development log](docs/en/DEVLOG.md)
 

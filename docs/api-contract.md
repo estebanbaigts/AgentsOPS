@@ -6,9 +6,9 @@ Chemin de base : `/api/v1`. JSON uniquement. Une fois l'API implémentée, le do
 
 Deux types d'identifiants authentifient les requêtes :
 - UI : `Authorization: Bearer <access JWT>` (15 min). `POST /auth/refresh` lit le cookie httpOnly `agentops_refresh` (`Secure`, `SameSite=Strict`, chemin `/api/v1/auth`) et exige l'en-tête `X-AgentOps-Client: web`. Cet en-tête force un preflight CORS, et CORS n'autorise que l'origine de l'UI.
-- SDK et machines : `Authorization: Bearer aok_<prefix>_<secret>` (clé d'API). Les scopes sont `ingest` (écriture des exécutions, des spans et des complétions) et `read` (endpoints de lecture). Les clés d'API ne peuvent pas appeler `/auth/*` ni les endpoints d'administration des membres, des invitations, des clés et du tenant.
+- SDK et machines : `Authorization: Bearer aok_<prefix>_<secret>` (clé d'API). Les scopes sont `ingest` (écriture des exécutions, des spans et des complétions) et `read` (endpoints de lecture). Les clés d'API ne peuvent pas appeler les endpoints d'administration des membres, des invitations, des clés et du tenant. Une requête vers une route `/auth` dont le bearer est une clé `aok_` reçoit un 403, routes publiques comprises.
 
-Le tenant vient toujours de l'identifiant. Aucun endpoint n'accepte `tenant_id` dans un chemin, une query ou un body. Un utilisateur qui a plusieurs memberships choisit le tenant actif à la connexion ou via `POST /auth/switch-tenant`, qui émet une nouvelle paire de jetons.
+Le tenant vient toujours de l'identifiant. Aucun endpoint n'accepte `tenant_id` dans un chemin, une query ou un body, à deux exceptions près : `POST /auth/login` (facultatif) et `POST /auth/switch-tenant` (obligatoire). Dans ces deux cas, `tenant_id` sert seulement à choisir un des memberships de l'appelant, et un tenant dont l'appelant n'est pas membre est refusé. Les deux émettent une nouvelle paire de jetons.
 
 Le serveur vérifie l'autorisation sur chaque route. Il lit le rôle de l'appelant dans `memberships` à chaque requête (avec un cache de quelques secondes), et le JWT ne porte aucun rôle.
 
@@ -41,15 +41,17 @@ La colonne Accès donne le rôle minimal pour les jetons utilisateur (`viewer` <
 ### Auth
 | Méthode | Chemin | Accès | Notes |
 | - | - | - | - |
-| POST | /auth/register | public | Crée un utilisateur et un tenant, et l'appelant en devient owner. Limitation de débit par IP avant authentification. Si l'email est déjà pris, la réponse est un 409 générique (l'énumération via register est une limite documentée, atténuée par la limitation de débit). |
-| POST | /auth/login | public | Throttling par IP et par couple (email, IP), ralentissement global par email, pas de verrouillage strict. Un email inconnu et un mauvais mot de passe reçoivent la même réponse, avec un temps de réponse similaire. |
-| POST | /auth/refresh | cookie | Fait tourner le jeton. Exige un membership valide et un utilisateur actif. Réutiliser un jeton déjà remplacé révoque toute la famille, sauf s'il s'agit du jeton immédiatement précédent dans les 30 s : la réponse est alors un 409 `refresh_in_progress` et le client réessaie avec son cookie le plus récent. |
-| POST | /auth/logout | user | Révoque la famille de jetons de rafraîchissement courante. |
-| POST | /auth/logout-all | user | Incrémente `token_version` et révoque toutes les familles. |
-| POST | /auth/switch-tenant | user | L'appelant doit être membre du tenant cible. |
-| POST | /auth/change-password | user | Incrémente `token_version`. |
-| GET | /auth/me | user | Utilisateur, tenant actif, rôle, memberships. |
+| POST | /auth/register | public | Crée un utilisateur et un tenant, et l'appelant en devient owner. Renvoie 201 avec la réponse de jetons, plus `user_id` et `tenant_id`. 10 par heure et par IP. Un email déjà pris reçoit un 409 `email_taken` (l'énumération via register est une limite documentée, atténuée par la limitation de débit). Un mot de passe trop faible reçoit un 422 `weak_password`. |
+| POST | /auth/login | public | Body : `email`, `password`, `tenant_id` facultatif. Sans `tenant_id`, le membership valide le plus ancien est utilisé. Compartiments : 30/min par IP, 10 par 15 min par couple (email, IP), 50 par 15 min par email toutes IP confondues, pas de verrouillage strict. Un email inconnu, un mauvais mot de passe, un utilisateur inactif et un `tenant_id` dont l'utilisateur n'est pas membre reçoivent tous le même 401 `invalid_credentials`, avec un temps de réponse similaire. Un utilisateur sans membership valide reçoit un 403 `no_active_tenant`. |
+| POST | /auth/refresh | cookie | Exige `X-AgentOps-Client: web` (403 `csrf` sinon). 120/min par IP. Fait tourner le jeton. Exige un membership valide et un utilisateur actif. Réutiliser un jeton déjà remplacé révoque toute la famille, sauf s'il s'agit du jeton immédiatement précédent dans les 30 s : la réponse est alors un 409 `refresh_in_progress` et le client réessaie avec son cookie le plus récent. Un rafraîchissement qui échoue en 401 efface le cookie. |
+| POST | /auth/logout | user | Révoque la famille de jetons de rafraîchissement courante. 204, efface le cookie. |
+| POST | /auth/logout-all | user | Incrémente `token_version` et révoque toutes les familles. 204, efface le cookie. |
+| POST | /auth/switch-tenant | user | Body : `tenant_id`. L'appelant doit être membre du tenant cible, sinon 404. Révoque la famille courante et renvoie une nouvelle paire de jetons. |
+| POST | /auth/change-password | user | Body : `current_password`, `new_password`. 5 par 15 min par utilisateur. Incrémente `token_version`, révoque toutes les familles et renvoie une nouvelle paire de jetons, ce qui garde l'appelant connecté. Un mot de passe actuel erroné reçoit un 403 `invalid_password`. |
+| GET | /auth/me | user | Utilisateur, tenant actif, rôle, memberships (avec le nom des tenants). |
 | POST | /invitations/accept | user | Body : jeton d'invitation. Accepté seulement si l'email de l'utilisateur connecté est égal à l'email invité. |
+
+Login, refresh, switch-tenant et change-password renvoient `{"data": {"access_token": "...", "token_type": "bearer", "expires_in": 900}}` et posent le cookie de rafraîchissement : `agentops_refresh`, `HttpOnly`, `Secure`, `SameSite=Strict`, `Path=/api/v1/auth`, `Max-Age` 14 jours. Quand le hachage des mots de passe est saturé, les routes login, register et change-password répondent 503 avec `Retry-After`. Quand Redis est indisponible, les compartiments d'auth répondent 503 `rate_limiter_unavailable`.
 
 ### Administration du tenant
 | Méthode | Chemin | Accès |
@@ -63,9 +65,9 @@ La colonne Accès donne le rôle minimal pour les jetons utilisateur (`viewer` <
 | POST | /tenant/transfer-ownership | owner |
 | POST | /invitations | admin. Renvoie 202 avec le même body, que l'email ait un compte ou non. Le jeton d'invitation n'est affiché qu'une fois et se transmet hors bande (pas d'envoi d'email en v1). Rôle ≤ au rôle de l'appelant, et on ne peut pas inviter un owner. |
 | GET / DELETE | /invitations, /invitations/{id} | admin |
-| GET | /api-keys | admin |
-| POST | /api-keys | admin. Renvoie la clé complète une seule fois. |
-| DELETE | /api-keys/{id} | admin. Révoque la clé. |
+| GET | /api-keys | admin. Pagination par clé, triée par `created_at` puis `id`, en ordre décroissant. Un curseur invalide reçoit un 422. |
+| POST | /api-keys | admin. Body : `name` (1 à 100 caractères), `scopes` (un sous-ensemble non vide de `ingest` et `read`), `expires_at` facultatif et dans le futur. Renvoie 201 avec la clé complète, affichée une seule fois. |
+| DELETE | /api-keys/{id} | admin. Révoque la clé et renvoie 204. Idempotent. La clé d'un autre tenant reçoit un 404. |
 | GET | /audit-logs | admin |
 
 ### Agents

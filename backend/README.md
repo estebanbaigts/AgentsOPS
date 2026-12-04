@@ -6,11 +6,11 @@ The FastAPI service of AgentOps. The design is described in the [English documen
 
 ## Démarrage local / Local setup
 
-1. Copier `deploy/dev/.env.example` vers `deploy/dev/.env` et remplacer chaque mot de passe. / Copy `deploy/dev/.env.example` to `deploy/dev/.env` and replace every password.
-2. Lancer Postgres / Start Postgres: `docker compose -f deploy/dev/compose.yaml up -d` (depuis la racine du dépôt / from the repository root).
+1. Copier `deploy/dev/.env.example` vers `deploy/dev/.env` et remplacer chaque mot de passe, `AGENTOPS_REDIS_PASSWORD` compris. / Copy `deploy/dev/.env.example` to `deploy/dev/.env` and replace every password, `AGENTOPS_REDIS_PASSWORD` included.
+2. Lancer Postgres et Redis / Start Postgres and Redis: `docker compose -f deploy/dev/compose.yaml up -d` (depuis la racine du dépôt / from the repository root).
 3. Depuis `backend/` / From `backend/`: `make install`, `make migrate`, `make test`.
 
-Les tests de base de données utilisent la base `agentops_test` et lisent les mots de passe dans `deploy/dev/.env`. / Database tests use the `agentops_test` database and read the passwords from `deploy/dev/.env`.
+Les tests de base de données utilisent la base `agentops_test` et lisent les mots de passe dans `deploy/dev/.env`. Les tests Redis suppriment leurs propres clés par préfixe. / Database tests use the `agentops_test` database and read the passwords from `deploy/dev/.env`. Redis tests delete their own keys by prefix.
 
 ## Commandes / Commands
 

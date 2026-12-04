@@ -9,9 +9,10 @@ La base est en PostgreSQL 16. Le serveur génère toutes les clés primaires sou
 - Rôles (détails dans [security-model.md](security-model.md#rôles-de-base-de-données-et-sécurité-au-niveau-des-lignes)) :
   - `agentops_migrator` : propriétaire de tous les objets, `BYPASSRLS`, il exécute Alembic et les tâches CLI d'exploitation. L'API et le worker ne l'utilisent jamais à l'exécution.
   - `agentops_app` : rôle d'exécution pour les données des tenants. Il est soumis à la RLS. Il n'a accès ni aux colonnes d'identifiants secrets, ni aux tables d'identité au-delà de ce qui est listé.
-  - `agentops_auth` : rôle d'exécution pour les recherches faites avant qu'un tenant soit connu. Il a `BYPASSRLS`, mais ses droits se limitent aux tables d'identité (`users`, `memberships`, `invitations`, `refresh_tokens`, `api_keys`), à `INSERT` sur `audit_logs` et à `SELECT (id, is_demo, retention_days, deleted_at)` sur `tenants`. Il n'a aucun droit sur les tables de traces, d'évaluations, d'alertes ou de clés.
+  - `agentops_auth` : rôle d'exécution pour les recherches faites avant qu'un tenant soit connu. Il a `BYPASSRLS`, mais ses droits se limitent aux tables d'identité (`users`, `memberships`, `invitations`, `refresh_tokens`, `api_keys`), à `INSERT` sur `audit_logs`, et sur `tenants` à `SELECT (id, name, slug, is_demo, retention_days, deleted_at)` et `INSERT (id, name, slug)` : l'inscription crée le tenant avant qu'un tenant soit défini, et `/auth/me` liste le nom des memberships. Il n'a aucun droit sur les tables de traces, d'évaluations ou d'alertes, ni sur `tenant_data_keys`.
 - `agentops_app` tourne avec `ALTER ROLE agentops_app SET statement_timeout = '10s'` et `idle_in_transaction_session_timeout = '30s'`.
 - Les montants sont stockés en `numeric(14,6)` USD et les durées en `integer` millisecondes.
+- Le serveur lit et écrit ces tables avec des tables SQLAlchemy Core et des listes de colonnes explicites. Les droits par colonne comme `users.password_hash` et `api_keys.secret_hash` feraient échouer un select d'entité ORM, qui lit toutes les colonnes.
 
 ## Identité et tenants
 
@@ -27,6 +28,7 @@ tenants                                          # RLS : SELECT/UPDATE USING (id
   quotas jsonb NOT NULL DEFAULT '{}'             # concurrence du moteur d'exécution, tokens/jour, coût/jour
   created_at timestamptz NOT NULL
   deleted_at timestamptz                         # renseigné au début de la suppression
+  # agentops_auth : SELECT (id, name, slug, is_demo, retention_days, deleted_at), INSERT (id, name, slug)
 
 tenant_data_keys                                 # appartient au tenant, RLS
   tenant_id uuid, version integer, PK (tenant_id, version)
@@ -45,11 +47,13 @@ users                                            # identité globale, sans tenan
   created_at, last_login_at timestamptz
   # agentops_app : droit par colonne SELECT (id, email, display_name, is_active, created_at),
   # politique RLS : id = app.user_id OR EXISTS membership in :tenant
+  # agentops_auth : SELECT, INSERT, UPDATE (password_hash, token_version, last_login_at, is_active)
 
 memberships                                      # appartient au tenant, RLS pour app ; le rôle auth lit tous les tenants
   tenant_id uuid, user_id uuid FK users, PK (tenant_id, user_id)
   role text NOT NULL CHECK (role IN ('owner','admin','member','viewer'))
   created_at timestamptz
+  # agentops_auth : SELECT, INSERT ; agentops_app : SELECT uniquement pour l'instant
 
 invitations                                      # appartient au tenant
   id uuid PK, tenant_id uuid NOT NULL
@@ -60,7 +64,7 @@ invitations                                      # appartient au tenant
   created_at, expires_at, accepted_at, revoked_at timestamptz
   UNIQUE (tenant_id, email) WHERE accepted_at IS NULL AND revoked_at IS NULL
 
-refresh_tokens                                   # accessible uniquement par agentops_auth
+refresh_tokens                                   # RLS forcée sans aucune politique : seul agentops_auth (BYPASSRLS) la lit
   id uuid PK
   user_id uuid FK users, tenant_id uuid FK tenants ON DELETE CASCADE
   family_id uuid NOT NULL
@@ -74,7 +78,7 @@ api_keys                                         # appartient au tenant ; recher
   id uuid PK, tenant_id uuid NOT NULL
   name text NOT NULL
   prefix char(8) UNIQUE NOT NULL                 # [a-z0-9]{8} ; la clé complète est aok_<prefix>_<secret>
-  secret_hash bytea NOT NULL                     # HMAC-SHA256(pepper[pepper_version], prefix || secret)
+  secret_hash bytea NOT NULL                     # HMAC-SHA256(pepper[pepper_version], prefix || ':' || secret)
   pepper_version smallint NOT NULL
   scopes text[] NOT NULL CHECK (scopes <@ ARRAY['ingest','read'])
   created_by uuid FK users

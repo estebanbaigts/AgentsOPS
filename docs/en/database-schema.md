@@ -9,9 +9,10 @@ The database is PostgreSQL 16. The server generates every primary key as a time-
 - Roles (details in [security-model.md](security-model.md#database-roles-and-row-level-security)):
   - `agentops_migrator`: owns all objects, `BYPASSRLS`, runs Alembic and operator CLI jobs. Never used by the API or worker at runtime.
   - `agentops_app`: runtime role for tenant data. Subject to RLS. No access to credential columns or to identity tables beyond what is listed.
-  - `agentops_auth`: runtime role for pre-tenant lookups. It has `BYPASSRLS`, but its grants cover only identity tables (`users`, `memberships`, `invitations`, `refresh_tokens`, `api_keys`), `INSERT` on `audit_logs`, and `SELECT (id, is_demo, retention_days, deleted_at)` on `tenants`. No grant on any trace, evaluation, alert or key table.
+  - `agentops_auth`: runtime role for pre-tenant lookups. It has `BYPASSRLS`, but its grants cover only identity tables (`users`, `memberships`, `invitations`, `refresh_tokens`, `api_keys`), `INSERT` on `audit_logs`, and on `tenants` `SELECT (id, name, slug, is_demo, retention_days, deleted_at)` and `INSERT (id, name, slug)`: registration creates the tenant before any tenant scope exists, and `/auth/me` lists membership names. No grant on any trace, evaluation or alert table, or on `tenant_data_keys`.
 - `agentops_app` runs with `ALTER ROLE agentops_app SET statement_timeout = '10s'` and `idle_in_transaction_session_timeout = '30s'`.
 - Money is stored as `numeric(14,6)` USD and durations as `integer` milliseconds.
+- The server reads and writes these tables through SQLAlchemy Core tables with explicit column lists. Column grants such as `users.password_hash` and `api_keys.secret_hash` would make an ORM entity select fail, because it reads every column.
 
 ## Identity and tenancy
 
@@ -27,6 +28,7 @@ tenants                                          # RLS: SELECT/UPDATE USING (id 
   quotas jsonb NOT NULL DEFAULT '{}'             # runtime concurrency, tokens/day, cost/day
   created_at timestamptz NOT NULL
   deleted_at timestamptz                         # set when deletion starts
+  # agentops_auth: SELECT (id, name, slug, is_demo, retention_days, deleted_at), INSERT (id, name, slug)
 
 tenant_data_keys                                 # tenant-owned, RLS
   tenant_id uuid, version integer, PK (tenant_id, version)
@@ -45,11 +47,13 @@ users                                            # global identity, no tenant_id
   created_at, last_login_at timestamptz
   # agentops_app: column grant SELECT (id, email, display_name, is_active, created_at),
   # RLS policy: id = app.user_id OR EXISTS membership in :tenant
+  # agentops_auth: SELECT, INSERT, UPDATE (password_hash, token_version, last_login_at, is_active)
 
 memberships                                      # tenant-owned, RLS for app; auth role reads across tenants
   tenant_id uuid, user_id uuid FK users, PK (tenant_id, user_id)
   role text NOT NULL CHECK (role IN ('owner','admin','member','viewer'))
   created_at timestamptz
+  # agentops_auth: SELECT, INSERT; agentops_app: SELECT only for now
 
 invitations                                      # tenant-owned
   id uuid PK, tenant_id uuid NOT NULL
@@ -60,7 +64,7 @@ invitations                                      # tenant-owned
   created_at, expires_at, accepted_at, revoked_at timestamptz
   UNIQUE (tenant_id, email) WHERE accepted_at IS NULL AND revoked_at IS NULL
 
-refresh_tokens                                   # accessed by agentops_auth only
+refresh_tokens                                   # forced RLS with no policy: only agentops_auth (BYPASSRLS) reads it
   id uuid PK
   user_id uuid FK users, tenant_id uuid FK tenants ON DELETE CASCADE
   family_id uuid NOT NULL
@@ -74,7 +78,7 @@ api_keys                                         # tenant-owned; lookup by prefi
   id uuid PK, tenant_id uuid NOT NULL
   name text NOT NULL
   prefix char(8) UNIQUE NOT NULL                 # [a-z0-9]{8}; full key is aok_<prefix>_<secret>
-  secret_hash bytea NOT NULL                     # HMAC-SHA256(pepper[pepper_version], prefix || secret)
+  secret_hash bytea NOT NULL                     # HMAC-SHA256(pepper[pepper_version], prefix || ':' || secret)
   pepper_version smallint NOT NULL
   scopes text[] NOT NULL CHECK (scopes <@ ARRAY['ingest','read'])
   created_by uuid FK users

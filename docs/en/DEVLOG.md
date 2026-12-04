@@ -33,3 +33,22 @@ Each unit of work adds one entry. Commit hashes are filled in once the commit ex
 - Tests executed: 314 tests, all green (RLS tests included, against Postgres 16), 92% branch coverage, ruff and strict mypy clean.
 - Commits: 3de82c7, 51ea1cb, 0418064, ca73087, 13ae2c7, 17b421e, 25f75ae, e165c58, 3a8fdc3, 564d633, 62c10f5.
 - Known limitations: formatting is not checked automatically (ruff's check mode needs a double hyphen option); migrations do not show in coverage because Alembic loads them outside the tracer; redacting a pathological 1 MiB string takes about 1.3 s.
+
+## 2026-12-04, phase 2 (part 2): authentication and API keys
+
+- Task: roadmap step 6, the auth module (register, login, refresh, logout, logout-all, change password, switch tenant, `/auth/me`), the `/api-keys` endpoints and API key authentication, Redis rate limiting, the principal cache and audit events. Security gates 1 and 2.
+- Decisions:
+  - Redis joins the dev stack: `redis:7.4-alpine`, password from `AGENTOPS_REDIS_PASSWORD` in `deploy/dev/.env`, configuration piped on stdin so the password stays out of the process list, `FLUSHALL`, `FLUSHDB`, `CONFIG` and `DEBUG` disabled, runs as the `redis` user, bound to `127.0.0.1:6379`. The tests clean up their own keys by prefix.
+  - New settings: `AGENTOPS_JWT_SECRET` (at least 32 bytes), `AGENTOPS_API_KEY_PEPPERS` (a JSON object from version to pepper, each at least 32 bytes, versions 1 to 32767, the highest signs new keys) and `AGENTOPS_REDIS_URL`. Rejected values never appear in error messages.
+  - The auth role also gets `INSERT (id, name, slug)` and `SELECT (name, slug)` on `tenants`, because registration creates the tenant before any tenant scope exists and `/auth/me` lists membership names. `refresh_tokens` has forced RLS and no policy, so only the auth role reads it.
+  - Data access uses SQLAlchemy Core tables with explicit column lists, because the column grants (`users.password_hash`, `api_keys.secret_hash`) break ORM entity selects.
+  - Login (optional) and switch-tenant are the only endpoints that take a `tenant_id`, and only to choose among the caller's own memberships.
+  - Refresh and every revocation lock the user row before they touch refresh tokens. Login's final write succeeds only if `token_version` did not change during the Argon2 work.
+  - Rate limiting uses a sliding window in Redis with one atomic Lua script. The auth buckets fail closed and the pre-auth and per-principal buckets fail open. IPv6 clients are keyed per /64, and Redis keys hold the SHA-256 of the normalised email, never the email.
+  - The principal cache keeps `(token_version, role)` for 5 s, also caches a negative result, and reads the database when Redis is down.
+  - A failed login is audited as `auth.login.failed` with a NULL tenant and a reason, never with the email.
+  - The docs are updated (API contract, schema, security model).
+- Adversarial review: four reviewers worked in parallel on isolated test databases, one lens each (session and token lifecycle, database privileges and isolation, abuse resistance, API keys and authorization), and proved each finding with an executed test. 13 confirmed findings, 8 distinct problems, none critical. Major: a refresh in flight survived the revocations; reuse detection missed a token rotated at the same moment; per-IP buckets used the full IPv6 address. Minor: login with the old password during a password change, control characters giving 500, tampered cursors and out-of-range dates giving 500, a rejected login using up the other buckets, an API key accepted on `/auth` routes. Each fix came with a regression test that failed on the old code. A final reviewer confirmed the fixes and found two more minor issues, both fixed. See `reviews/phase-2-security-review.md`. Gates 1 and 2 pass.
+- Tests executed: 479 tests, all green, 93% branch coverage, ruff, ruff format check and strict mypy clean.
+- Commits: 8c32eb6, 3048dd2, 752346e, 917434a.
+- Known limitations: one Argon2 at a time per process by default (about 20 logins per second before 503); the principal cache can serve an old access token for up to 5 s after a logout-all in a narrow race; a login that overlaps a logout-all gets 401; revoking a removed member's sessions and invitations come with step 7; CORS is not configured yet; the dev `.env` holds only the database and Redis passwords, so running the API locally still needs the JWT secret and peppers.

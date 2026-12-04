@@ -12,7 +12,8 @@ La phase 1 (architecture) est approuvée. La phase 2 (fondations du backend) est
 | - | - |
 | Architecture et documents de conception | Approuvés (revue de conception sous 3 angles, 77 constats résolus) |
 | Backend : outillage, cœur, base de données avec RLS, primitives de sécurité, masquage, journalisation | Implémenté et testé (314 tests, 92 % de couverture) |
-| Backend : authentification, tenants, agents, exécutions | Non démarré |
+| Backend : authentification et clés d'API | Implémenté et testé (479 tests, 93 % de couverture) |
+| Backend : tenants (invitations, membres, RBAC), agents, exécutions | Non démarré |
 | SDK, frontend, infra | Non démarré |
 
 ## Documentation
@@ -23,6 +24,7 @@ La phase 1 (architecture) est approuvée. La phase 2 (fondations du backend) est
 - [Conception du SDK Python](docs/sdk-design.md)
 - [Sécurité et modèle de menaces](docs/security-model.md)
 - [Revue d'architecture de la phase 1](docs/reviews/phase-1-architecture-review.md)
+- [Revue de sécurité de la phase 2](docs/reviews/phase-2-security-review.md)
 - [Feuille de route](docs/roadmap.md)
 - [Journal de développement](docs/DEVLOG.md)
 

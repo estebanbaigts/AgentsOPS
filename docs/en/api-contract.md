@@ -6,9 +6,9 @@ Base path: `/api/v1`. JSON only. Once the API is implemented, the OpenAPI docume
 
 Two kinds of credentials authenticate requests:
 - UI: `Authorization: Bearer <access JWT>` (15 min). `POST /auth/refresh` reads the httpOnly `agentops_refresh` cookie (`Secure`, `SameSite=Strict`, path `/api/v1/auth`) and requires the header `X-AgentOps-Client: web`. That header forces a CORS preflight, and CORS allows only the UI origin.
-- SDK and machines: `Authorization: Bearer aok_<prefix>_<secret>` (API key). Scopes are `ingest` (write executions, spans and completions) and `read` (read endpoints). API keys cannot call `/auth/*` or the member, invitation, key and tenant administration endpoints.
+- SDK and machines: `Authorization: Bearer aok_<prefix>_<secret>` (API key). Scopes are `ingest` (write executions, spans and completions) and `read` (read endpoints). API keys cannot call the member, invitation, key and tenant administration endpoints. A request to any `/auth` route that carries an `aok_` key as its bearer gets 403, public routes included.
 
-The tenant always comes from the credential. No endpoint accepts `tenant_id` in a path, query or body. A user with several memberships picks the active tenant at login or through `POST /auth/switch-tenant`, which issues a new token pair.
+The tenant always comes from the credential. No endpoint accepts `tenant_id` in a path, query or body, with two exceptions: `POST /auth/login` (optional) and `POST /auth/switch-tenant` (required). There, `tenant_id` only picks one of the caller's own memberships, and a tenant the caller is not a member of is refused. Both issue a new token pair.
 
 The server checks authorization on every route. It reads the caller's role from `memberships` on each request (cached for a few seconds), and the JWT carries no role.
 
@@ -41,15 +41,17 @@ The Access column gives the minimum role for user tokens (`viewer` < `member` < 
 ### Auth
 | Method | Path | Access | Notes |
 | - | - | - | - |
-| POST | /auth/register | public | Creates a user and a tenant, and the caller becomes owner. Pre-auth IP rate limit. If the email is taken, the response is a generic 409 (enumeration through register is a documented limitation, mitigated by rate limits). |
-| POST | /auth/login | public | Per-IP and per-(email, IP) throttling, a global per-email slowdown, no hard lockout. An unknown email and a wrong password get the same response with similar timing. |
-| POST | /auth/refresh | cookie | Rotates the token. Requires a live membership and an active user. Reusing a rotated token revokes the family, unless it is the immediately previous token within 30 s: that returns 409 `refresh_in_progress` and the client retries with its newest cookie. |
-| POST | /auth/logout | user | Revokes the current refresh family. |
-| POST | /auth/logout-all | user | Bumps `token_version` and revokes every family. |
-| POST | /auth/switch-tenant | user | The caller must be a member of the target tenant. |
-| POST | /auth/change-password | user | Bumps `token_version`. |
-| GET | /auth/me | user | User, active tenant, role, memberships. |
+| POST | /auth/register | public | Creates a user and a tenant, and the caller becomes owner. Returns 201 with the token response plus `user_id` and `tenant_id`. 10 per hour per IP. A taken email gets 409 `email_taken` (enumeration through register is a documented limitation, mitigated by rate limits). A weak password gets 422 `weak_password`. |
+| POST | /auth/login | public | Body: `email`, `password`, optional `tenant_id`. Without `tenant_id` the oldest live membership is used. Buckets: 30/min per IP, 10 per 15 min per (email, IP), 50 per 15 min per email across IPs, no hard lockout. An unknown email, a wrong password, an inactive user and a `tenant_id` the user is not a member of all get the same 401 `invalid_credentials`, with similar timing. A user with no live membership gets 403 `no_active_tenant`. |
+| POST | /auth/refresh | cookie | Requires `X-AgentOps-Client: web` (403 `csrf` otherwise). 120/min per IP. Rotates the token. Requires a live membership and an active user. Reusing a rotated token revokes the family, unless it is the immediately previous token within 30 s: that returns 409 `refresh_in_progress` and the client retries with its newest cookie. A refresh that fails with 401 clears the cookie. |
+| POST | /auth/logout | user | Revokes the current refresh family. 204, clears the cookie. |
+| POST | /auth/logout-all | user | Bumps `token_version` and revokes every family. 204, clears the cookie. |
+| POST | /auth/switch-tenant | user | Body: `tenant_id`. The caller must be a member of the target tenant, otherwise 404. Revokes the current family and returns a new token pair. |
+| POST | /auth/change-password | user | Body: `current_password`, `new_password`. 5 per 15 min per user. Bumps `token_version`, revokes every family and returns a new token pair, so the caller stays signed in. A wrong current password gets 403 `invalid_password`. |
+| GET | /auth/me | user | User, active tenant, role, memberships (with tenant names). |
 | POST | /invitations/accept | user | Body: invitation token. Accepted only if the logged-in user's email equals the invited email. |
+
+Login, refresh, switch-tenant and change-password return `{"data": {"access_token": "...", "token_type": "bearer", "expires_in": 900}}` and set the refresh cookie: `agentops_refresh`, `HttpOnly`, `Secure`, `SameSite=Strict`, `Path=/api/v1/auth`, `Max-Age` 14 days. When password hashing is saturated, the login, register and change-password routes answer 503 with `Retry-After`. When Redis is down, the auth buckets answer 503 `rate_limiter_unavailable`.
 
 ### Tenant administration
 | Method | Path | Access |
@@ -63,9 +65,9 @@ The Access column gives the minimum role for user tokens (`viewer` < `member` < 
 | POST | /tenant/transfer-ownership | owner |
 | POST | /invitations | admin. Returns 202 with the same body whether or not the email has an account. The invitation token is shown once and is shared out of band (no email delivery in v1). Role ≤ caller's role, and owner is not invitable. |
 | GET / DELETE | /invitations, /invitations/{id} | admin |
-| GET | /api-keys | admin |
-| POST | /api-keys | admin. Returns the full key once. |
-| DELETE | /api-keys/{id} | admin. Revokes the key. |
+| GET | /api-keys | admin. Keyset pagination ordered by `created_at` then `id`, descending. An invalid cursor gets 422. |
+| POST | /api-keys | admin. Body: `name` (1 to 100 characters), `scopes` (a non empty subset of `ingest` and `read`), optional `expires_at` in the future. Returns 201 with the full key, shown once. |
+| DELETE | /api-keys/{id} | admin. Revokes the key and returns 204. Idempotent. Another tenant's key gets 404. |
 | GET | /audit-logs | admin |
 
 ### Agents
