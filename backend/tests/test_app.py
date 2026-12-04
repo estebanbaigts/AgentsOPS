@@ -5,10 +5,9 @@ from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 from pydantic import BaseModel
 
-from agentops_server.core.config import Settings
 from agentops_server.core.errors import NotFoundError
 from agentops_server.main import create_app
-from tests.conftest import DUMMY_URL
+from tests.conftest import offline_settings
 
 
 class _Payload(BaseModel):
@@ -16,9 +15,7 @@ class _Payload(BaseModel):
 
 
 def _app() -> FastAPI:
-    app = create_app(
-        Settings(max_body_bytes=2048, database_url=DUMMY_URL, database_auth_url=DUMMY_URL)
-    )
+    app = create_app(offline_settings(max_body_bytes=2048))
 
     @app.post("/test/echo")
     async def echo(payload: _Payload) -> dict[str, int]:

@@ -64,6 +64,8 @@ xfail_strict = true
 [tool.coverage.run]
 source = ["agentops_server"]
 branch = true
+# SQLAlchemy async resumes code inside greenlets, which coverage misses otherwise.
+concurrency = ["greenlet", "thread"]
 
 [tool.coverage.report]
 show_missing = true

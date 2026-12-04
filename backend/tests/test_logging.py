@@ -7,10 +7,9 @@ import pytest
 import structlog
 from httpx import ASGITransport, AsyncClient
 
-from agentops_server.core.config import Settings
 from agentops_server.core.logging import configure_logging
 from agentops_server.main import create_app
-from tests.conftest import DUMMY_URL
+from tests.conftest import offline_settings
 
 FAKE_KEY = "sk-ant-api03-" + "A1b2C3d4E5" * 4
 
@@ -58,7 +57,7 @@ def test_uvicorn_access_log_is_disabled(log_stream: io.StringIO) -> None:
 
 
 async def test_access_log_omits_query_string() -> None:
-    app = create_app(Settings(database_url=DUMMY_URL, database_auth_url=DUMMY_URL))
+    app = create_app(offline_settings())
     stream = io.StringIO()
     configure_logging("INFO", stream=stream)
     try:

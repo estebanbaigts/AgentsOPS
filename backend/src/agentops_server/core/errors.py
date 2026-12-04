@@ -51,8 +51,16 @@ class PayloadTooLargeError(AppError):
     status, code, title = 413, "payload_too_large", "Payload too large"
 
 
+class ValidationFailedError(AppError):
+    status, code, title = 422, "validation", "Validation failed"
+
+
 class RateLimitedError(AppError):
     status, code, title = 429, "rate_limited", "Too many requests"
+
+
+class ServiceUnavailableError(AppError):
+    status, code, title = 503, "service_unavailable", "Service unavailable"
 
 
 def problem(
@@ -84,8 +92,7 @@ def _safe_validation_errors(exc: RequestValidationError) -> list[dict[str, Any]]
     return [{"loc": list(err.get("loc", ())), "msg": err.get("msg", "")} for err in exc.errors()]
 
 
-async def _app_error_handler(request: Request, exc: Exception) -> JSONResponse:
-    exc = cast(AppError, exc)
+def app_error_response(request: Request, exc: AppError) -> JSONResponse:
     return problem(
         request,
         status=exc.status,
@@ -94,6 +101,10 @@ async def _app_error_handler(request: Request, exc: Exception) -> JSONResponse:
         detail=exc.detail,
         headers=exc.headers,
     )
+
+
+async def _app_error_handler(request: Request, exc: Exception) -> JSONResponse:
+    return app_error_response(request, cast(AppError, exc))
 
 
 async def _validation_error_handler(request: Request, exc: Exception) -> JSONResponse:

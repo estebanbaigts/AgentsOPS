@@ -2,11 +2,14 @@
 
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from typing import Final
 
 from fastapi import APIRouter, FastAPI, Request
 from fastapi.responses import JSONResponse
+from redis.asyncio import Redis
 
 from agentops_server import __version__
+from agentops_server.core.clock import Clock, utc_now
 from agentops_server.core.config import Settings, get_settings
 from agentops_server.core.errors import problem, register_error_handlers
 from agentops_server.core.logging import configure_logging
@@ -16,18 +19,28 @@ from agentops_server.core.middleware import (
     RequestIdMiddleware,
 )
 from agentops_server.db.database import Database
+from agentops_server.security.rate_limit import PreAuthRateLimitMiddleware, RateLimiter
 
 API_PREFIX = "/api/v1"
+# A stalled Redis must not hold every rate limited request for long.
+REDIS_TIMEOUT_SECONDS: Final = 2.0
 
 
-def create_app(settings: Settings | None = None) -> FastAPI:
+def create_app(settings: Settings | None = None, clock: Clock = utc_now) -> FastAPI:
     settings = settings or get_settings()
     configure_logging(settings.log_level)
     database = Database(settings)
+    redis = Redis.from_url(
+        settings.redis_url.get_secret_value(),
+        socket_timeout=REDIS_TIMEOUT_SECONDS,
+        socket_connect_timeout=REDIS_TIMEOUT_SECONDS,
+    )
+    rate_limiter = RateLimiter(redis, clock)
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         yield
+        await redis.aclose()
         await database.dispose()
 
     app = FastAPI(
@@ -40,10 +53,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
     app.state.settings = settings
     app.state.db = database
+    app.state.clock = clock
+    app.state.redis = redis
+    app.state.rate_limiter = rate_limiter
     register_error_handlers(app)
 
     # Starlette runs the last added middleware first: request ID wraps everything.
     app.add_middleware(BodySizeLimitMiddleware, max_bytes=settings.max_body_bytes)
+    app.add_middleware(PreAuthRateLimitMiddleware, limiter=rate_limiter)
     app.add_middleware(AccessLogMiddleware)
     app.add_middleware(RequestIdMiddleware)
 
@@ -59,6 +76,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             await database.ping()
         except Exception:
             return problem(request, status=503, code="not_ready", title="Database unavailable")
+        try:
+            await redis.ping()
+        except Exception:
+            return problem(request, status=503, code="not_ready", title="Redis unavailable")
         return {"status": "ok"}
 
     app.include_router(health)
