@@ -9,7 +9,12 @@ from fastapi.responses import JSONResponse
 from agentops_server import __version__
 from agentops_server.core.config import Settings, get_settings
 from agentops_server.core.errors import problem, register_error_handlers
-from agentops_server.core.middleware import BodySizeLimitMiddleware, RequestIdMiddleware
+from agentops_server.core.logging import configure_logging
+from agentops_server.core.middleware import (
+    AccessLogMiddleware,
+    BodySizeLimitMiddleware,
+    RequestIdMiddleware,
+)
 from agentops_server.db.database import Database
 
 API_PREFIX = "/api/v1"
@@ -17,6 +22,7 @@ API_PREFIX = "/api/v1"
 
 def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or get_settings()
+    configure_logging(settings.log_level)
     database = Database(settings)
 
     @asynccontextmanager
@@ -38,6 +44,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     # Starlette runs the last added middleware first: request ID wraps everything.
     app.add_middleware(BodySizeLimitMiddleware, max_bytes=settings.max_body_bytes)
+    app.add_middleware(AccessLogMiddleware)
     app.add_middleware(RequestIdMiddleware)
 
     health = APIRouter(prefix=API_PREFIX, tags=["health"])
