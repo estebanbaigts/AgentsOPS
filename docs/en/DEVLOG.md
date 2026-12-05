@@ -52,3 +52,25 @@ Each unit of work adds one entry. Commit hashes are filled in once the commit ex
 - Tests executed: 479 tests, all green, 93% branch coverage, ruff, ruff format check and strict mypy clean.
 - Commits: 8c32eb6, 3048dd2, 752346e, 917434a.
 - Known limitations: one Argon2 at a time per process by default (about 20 logins per second before 503); the principal cache can serve an old access token for up to 5 s after a logout-all in a narrow race; a login that overlaps a logout-all gets 401; revoking a removed member's sessions and invitations come with step 7; CORS is not configured yet; the dev `.env` holds only the database and Redis passwords, so running the API locally still needs the JWT secret and peppers.
+
+## 2026-12-05, phase 2 (part 3): tenancy
+
+- Task: roadmap step 7, the `/tenant` endpoints (settings, members, ownership transfer, deletion), the `/invitations` endpoints including accept, `GET /audit-logs`, and the isolation tests. Security gate 4.
+- Decisions:
+  - Migration 0003 adds `invitations` with `accepted_by`, `UNIQUE (tenant_id, id)`, an index on `(tenant_id, created_at DESC, id DESC)` and forced RLS. The app role reads every column except `token_hash`, inserts, and updates only `revoked_at`; the auth role reads and updates `accepted_at` and `accepted_by`. The app role also gets `UPDATE (role)` and `DELETE` on `memberships` and `UPDATE (deleted_at)` on `tenants`. The app role still creates no membership: the auth role creates them, at registration or when an invitation is accepted.
+  - `api_keys.creator_removed_at` is set when the key's creator is removed, and `GET /api-keys` shows it.
+  - The target's current role and the new role must be ≤ the caller's role, so only owners change or remove an owner row or grant owner. The last owner can be neither demoted nor removed (409 `last_owner`).
+  - Every membership change, ownership transfer, settings change, tenant deletion and invitation creation locks the tenant row (`FOR NO KEY UPDATE`) and reads the caller's role again under that lock.
+  - Removing a member deletes the membership, flags the API keys they created, revokes their pending invitations and their refresh tokens for the tenant, under the same user row lock as refresh. Demoting a member revokes their pending invitations whose role is above the new role.
+  - `PATCH /tenant` uses strict types, rejects unknown fields and null values, replaces `redaction_config` and `quotas` as a whole, and writes and audits only the fields whose value changes. `allowed_providers` and quotas need owner. The provider list is a constant until Phase 3.
+  - `DELETE /tenant` sets `deleted_at`, revokes every refresh token of the tenant and marks the members' cache entries stale. The purge job and crypto-shredding come with the worker.
+  - Accepting an invitation answers the same 404 `invitation_invalid` for every invalid case and does not switch tenant. Invitation creation is limited to 100 per hour per tenant and accept to 10 per 15 min per user, both fail closed.
+  - Invalidating the principal cache writes a `stale` marker for 5 s instead of deleting the entry, and the fill uses `SET NX`.
+  - Text fields reject C0 and C1 controls, line and paragraph separators and bidi overrides.
+  - `auth.tenant.switched` no longer records the previous tenant id.
+  - The route permission test pins `(min_role, scope)` for every route, and WebSocket routes and mounts fail closed.
+  - The docs are updated (API contract, schema, security model).
+- Adversarial review: four reviewers worked in parallel on isolated test databases, one lens each (authorization, invitations, isolation and privileges, settings and abuse), and proved each finding with an executed test. 8 confirmed findings, 7 distinct problems, none critical. Major: a pending invitation outlived its inviter's demotion or removal; a request in flight could cache a removed membership back for up to 5 s; tenant deletion and settings changes trusted the role read before the lock. Minor: the route permission test missed WebSocket routes and mounts, `auth.tenant.switched` showed the previous tenant id, `retention_days: true` was stored as 1, text fields accepted C1 controls, bidi overrides and line separators. Each fix came with a regression test that failed on the old code. A final reviewer disabled each fix on a scratch copy, watched its test fail, and found two more minor issues, both fixed. See `reviews/phase-2-security-review.md`. Gate 4 passes.
+- Tests executed: 616 tests, all green, 93% branch coverage, ruff, ruff format check and strict mypy clean.
+- Commits: 0dc9da3, 5d002f8.
+- Known limitations: a cache lookup in flight longer than the 5 s marker can still write old state back; logout-all and password change mark only the cache keys that exist when they run; an invitation accepted just before its inviter is removed keeps its role; tenant deletion only marks the tenant until the worker and `tenant_data_keys` arrive; the provider list is a code constant until Phase 3.

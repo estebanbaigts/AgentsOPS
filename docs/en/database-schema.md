@@ -28,6 +28,7 @@ tenants                                          # RLS: SELECT/UPDATE USING (id 
   quotas jsonb NOT NULL DEFAULT '{}'             # runtime concurrency, tokens/day, cost/day
   created_at timestamptz NOT NULL
   deleted_at timestamptz                         # set when deletion starts
+  # agentops_app: SELECT, UPDATE (name, retention_days, redaction_config, allowed_providers, quotas, deleted_at)
   # agentops_auth: SELECT (id, name, slug, is_demo, retention_days, deleted_at), INSERT (id, name, slug)
 
 tenant_data_keys                                 # tenant-owned, RLS
@@ -53,16 +54,21 @@ memberships                                      # tenant-owned, RLS for app; au
   tenant_id uuid, user_id uuid FK users, PK (tenant_id, user_id)
   role text NOT NULL CHECK (role IN ('owner','admin','member','viewer'))
   created_at timestamptz
-  # agentops_auth: SELECT, INSERT; agentops_app: SELECT only for now
+  # agentops_auth: SELECT, INSERT (at registration for the owner, otherwise only by accepting an invitation)
+  # agentops_app: SELECT, UPDATE (role), DELETE (member endpoints)
 
-invitations                                      # tenant-owned
-  id uuid PK, tenant_id uuid NOT NULL
+invitations                                      # tenant-owned, forced RLS
+  id uuid PK, tenant_id uuid NOT NULL, UNIQUE (tenant_id, id)
   email citext NOT NULL
   role text NOT NULL CHECK (role IN ('admin','member','viewer'))
   token_hash bytea UNIQUE NOT NULL               # SHA-256 of 256-bit token, shown once to the inviter
-  invited_by uuid FK users
+  invited_by uuid FK users ON DELETE SET NULL
   created_at, expires_at, accepted_at, revoked_at timestamptz
+  accepted_by uuid FK users ON DELETE SET NULL
   UNIQUE (tenant_id, email) WHERE accepted_at IS NULL AND revoked_at IS NULL
+  INDEX (tenant_id, created_at DESC, id DESC)
+  # agentops_app: SELECT on every column except token_hash, INSERT, UPDATE (revoked_at)
+  # agentops_auth: SELECT, UPDATE (accepted_at, accepted_by)
 
 refresh_tokens                                   # forced RLS with no policy: only agentops_auth (BYPASSRLS) reads it
   id uuid PK
@@ -84,6 +90,8 @@ api_keys                                         # tenant-owned; lookup by prefi
   created_by uuid FK users
   created_at, expires_at, revoked_at timestamptz
   last_used_at timestamptz                       # updated at most once per minute
+  creator_removed_at timestamptz                 # set when the creator is removed from the tenant
+  # agentops_app: SELECT and UPDATE on creator_removed_at; GET /api-keys shows it
 ```
 
 ## Agents and executions
@@ -283,5 +291,5 @@ Grants and policies: `agentops_app` has `INSERT, SELECT` only, with `FOR SELECT 
 
 - Retention: a nightly Celery job lists tenants through the auth role, then, per tenant in its own scoped transactions, deletes in batches `executions` with `created_at < now() - retention_days` (cascading to spans and evaluation results) and old `alert_events`, and writes one audit entry per run.
 - Single execution: an admin calls `DELETE /executions/{id}`, and the deletion is audited.
-- Tenant: `DELETE /tenant` (owner, confirmed by slug) sets `deleted_at`, deletes all `tenant_data_keys` rows (crypto-shredding of live data, committed first), then a worker job deletes the tenant row; `ON DELETE CASCADE` removes all tenant-owned rows.
+- Tenant: `DELETE /tenant` (owner, confirmed by slug) sets `deleted_at` and revokes every refresh token of the tenant, so every credential of the tenant gets 401 from then on. With the worker and `tenant_data_keys`, it will also delete all `tenant_data_keys` rows (crypto-shredding of live data, committed first), then a worker job will delete the tenant row; `ON DELETE CASCADE` removes all tenant-owned rows.
 - Guarantees: deleted rows disappear from the application immediately, but their ciphertext can survive in dead tuples, WAL and backups until vacuum and backup expiry. For a deleted tenant, those copies are unreadable only once no backup still holds its wrapped keys, so the backup retention period bounds true erasure. Rotating the master key after a tenant deletion shortens that window.

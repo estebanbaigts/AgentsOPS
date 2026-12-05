@@ -13,7 +13,8 @@ Phase 1 (architecture) is approved. Phase 2 (backend foundation) is in progress.
 | Architecture and design docs | Approved (3-lens design review, 77 findings resolved) |
 | Backend: tooling, core, database with RLS, security primitives, redaction, logging | Implemented and tested (314 tests, 92% coverage) |
 | Backend: authentication and API keys | Implemented and tested (479 tests, 93% coverage) |
-| Backend: tenants (invitations, members, RBAC), agents, executions | Not started |
+| Backend: tenants (members, invitations, settings, audit logs, RBAC) | Implemented and tested (616 tests, 93% coverage) |
+| Backend: agents, executions | Not started |
 | SDK, frontend, infra | Not started |
 
 ## Documentation

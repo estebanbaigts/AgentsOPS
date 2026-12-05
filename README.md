@@ -13,7 +13,8 @@ La phase 1 (architecture) est approuvée. La phase 2 (fondations du backend) est
 | Architecture et documents de conception | Approuvés (revue de conception sous 3 angles, 77 constats résolus) |
 | Backend : outillage, cœur, base de données avec RLS, primitives de sécurité, masquage, journalisation | Implémenté et testé (314 tests, 92 % de couverture) |
 | Backend : authentification et clés d'API | Implémenté et testé (479 tests, 93 % de couverture) |
-| Backend : tenants (invitations, membres, RBAC), agents, exécutions | Non démarré |
+| Backend : tenants (membres, invitations, paramètres, journaux d'audit, RBAC) | Implémenté et testé (616 tests, 93 % de couverture) |
+| Backend : agents, exécutions | Non démarré |
 | SDK, frontend, infra | Non démarré |
 
 ## Documentation

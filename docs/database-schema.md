@@ -28,6 +28,7 @@ tenants                                          # RLS : SELECT/UPDATE USING (id
   quotas jsonb NOT NULL DEFAULT '{}'             # concurrence du moteur d'exécution, tokens/jour, coût/jour
   created_at timestamptz NOT NULL
   deleted_at timestamptz                         # renseigné au début de la suppression
+  # agentops_app : SELECT, UPDATE (name, retention_days, redaction_config, allowed_providers, quotas, deleted_at)
   # agentops_auth : SELECT (id, name, slug, is_demo, retention_days, deleted_at), INSERT (id, name, slug)
 
 tenant_data_keys                                 # appartient au tenant, RLS
@@ -53,16 +54,21 @@ memberships                                      # appartient au tenant, RLS pou
   tenant_id uuid, user_id uuid FK users, PK (tenant_id, user_id)
   role text NOT NULL CHECK (role IN ('owner','admin','member','viewer'))
   created_at timestamptz
-  # agentops_auth : SELECT, INSERT ; agentops_app : SELECT uniquement pour l'instant
+  # agentops_auth : SELECT, INSERT (à l'inscription pour l'owner, sinon seulement en acceptant une invitation)
+  # agentops_app : SELECT, UPDATE (role), DELETE (endpoints des membres)
 
-invitations                                      # appartient au tenant
-  id uuid PK, tenant_id uuid NOT NULL
+invitations                                      # appartient au tenant, RLS forcée
+  id uuid PK, tenant_id uuid NOT NULL, UNIQUE (tenant_id, id)
   email citext NOT NULL
   role text NOT NULL CHECK (role IN ('admin','member','viewer'))
   token_hash bytea UNIQUE NOT NULL               # SHA-256 d'un jeton de 256 bits, affiché une seule fois à l'invitant
-  invited_by uuid FK users
+  invited_by uuid FK users ON DELETE SET NULL
   created_at, expires_at, accepted_at, revoked_at timestamptz
+  accepted_by uuid FK users ON DELETE SET NULL
   UNIQUE (tenant_id, email) WHERE accepted_at IS NULL AND revoked_at IS NULL
+  INDEX (tenant_id, created_at DESC, id DESC)
+  # agentops_app : SELECT sur toutes les colonnes sauf token_hash, INSERT, UPDATE (revoked_at)
+  # agentops_auth : SELECT, UPDATE (accepted_at, accepted_by)
 
 refresh_tokens                                   # RLS forcée sans aucune politique : seul agentops_auth (BYPASSRLS) la lit
   id uuid PK
@@ -84,6 +90,8 @@ api_keys                                         # appartient au tenant ; recher
   created_by uuid FK users
   created_at, expires_at, revoked_at timestamptz
   last_used_at timestamptz                       # mis à jour au plus une fois par minute
+  creator_removed_at timestamptz                 # renseigné quand le créateur est retiré du tenant
+  # agentops_app : SELECT et UPDATE sur creator_removed_at ; GET /api-keys l'affiche
 ```
 
 ## Agents et exécutions
@@ -283,5 +291,5 @@ Droits et politiques : `agentops_app` n'a que `INSERT, SELECT`, avec `FOR SELECT
 
 - Rétention : une tâche Celery nocturne liste les tenants via le rôle auth puis, pour chaque tenant et dans ses propres transactions limitées à ce tenant, supprime par lots les `executions` dont `created_at < now() - retention_days` (avec cascade vers les spans et les résultats d'évaluation) ainsi que les anciens `alert_events`. Elle écrit une entrée d'audit par passage.
 - Exécution isolée : un admin appelle `DELETE /executions/{id}`, et la suppression est auditée.
-- Tenant : `DELETE /tenant` (owner, confirmation par le slug) renseigne `deleted_at` et supprime toutes les lignes de `tenant_data_keys` (crypto-effacement des données vivantes, validé en premier). Une tâche du worker supprime ensuite la ligne du tenant, et `ON DELETE CASCADE` retire toutes les lignes qui lui appartiennent.
+- Tenant : `DELETE /tenant` (owner, confirmation par le slug) renseigne `deleted_at` et révoque tous les jetons de rafraîchissement du tenant, si bien que tous les identifiants du tenant reçoivent ensuite un 401. Avec le worker et `tenant_data_keys`, la suppression effacera aussi toutes les lignes de `tenant_data_keys` (crypto-effacement des données vivantes, validé en premier), puis une tâche du worker supprimera la ligne du tenant ; `ON DELETE CASCADE` retirera toutes les lignes qui lui appartiennent.
 - Garanties : les lignes supprimées disparaissent immédiatement de l'application, mais leur texte chiffré peut subsister dans les tuples morts, le WAL et les sauvegardes jusqu'au passage du vacuum et à l'expiration des sauvegardes. Pour un tenant supprimé, ces copies ne deviennent illisibles qu'une fois qu'aucune sauvegarde ne contient plus ses clés enveloppées : la durée de rétention des sauvegardes borne donc l'effacement réel. Faire tourner la clé maîtresse après la suppression d'un tenant raccourcit cette fenêtre.

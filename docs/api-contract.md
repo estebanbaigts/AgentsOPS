@@ -6,7 +6,7 @@ Chemin de base : `/api/v1`. JSON uniquement. Une fois l'API implémentée, le do
 
 Deux types d'identifiants authentifient les requêtes :
 - UI : `Authorization: Bearer <access JWT>` (15 min). `POST /auth/refresh` lit le cookie httpOnly `agentops_refresh` (`Secure`, `SameSite=Strict`, chemin `/api/v1/auth`) et exige l'en-tête `X-AgentOps-Client: web`. Cet en-tête force un preflight CORS, et CORS n'autorise que l'origine de l'UI.
-- SDK et machines : `Authorization: Bearer aok_<prefix>_<secret>` (clé d'API). Les scopes sont `ingest` (écriture des exécutions, des spans et des complétions) et `read` (endpoints de lecture). Les clés d'API ne peuvent pas appeler les endpoints d'administration des membres, des invitations, des clés et du tenant. Une requête vers une route `/auth` dont le bearer est une clé `aok_` reçoit un 403, routes publiques comprises.
+- SDK et machines : `Authorization: Bearer aok_<prefix>_<secret>` (clé d'API). Les scopes sont `ingest` (écriture des exécutions, des spans et des complétions) et `read` (endpoints de lecture). Les clés d'API ne peuvent pas appeler les endpoints d'administration des membres, des invitations, des clés, des journaux d'audit et du tenant, sauf `GET /tenant` avec le scope `read`. Une requête vers une route `/auth` dont le bearer est une clé `aok_` reçoit un 403, routes publiques comprises.
 
 Le tenant vient toujours de l'identifiant. Aucun endpoint n'accepte `tenant_id` dans un chemin, une query ou un body, à deux exceptions près : `POST /auth/login` (facultatif) et `POST /auth/switch-tenant` (obligatoire). Dans ces deux cas, `tenant_id` sert seulement à choisir un des memberships de l'appelant, et un tenant dont l'appelant n'est pas membre est refusé. Les deux émettent une nouvelle paire de jetons.
 
@@ -27,6 +27,7 @@ Les erreurs suivent la RFC 7807 `application/problem+json` :
   "errors": [ { "loc": ["body", "name"], "msg": "..." } ] }
 ```
 - Les erreurs de validation ne renvoient jamais la valeur soumise (les champs pydantic `input`, `ctx` et `url` sont retirés).
+- Les champs texte (noms, emails, clés de masquage, filtre `action` des journaux d'audit) refusent avec un 422 les caractères de contrôle C0 et C1, les séparateurs de ligne et de paragraphe et les surcharges bidi.
 - Une ressource d'un autre tenant et une ressource inexistante renvoient toutes deux 404, jamais 403, ce qui empêche de sonder les ID. Un 403 signifie que la ressource vous appartient, mais que votre rôle ou votre scope n'autorise pas l'action.
 - Les réponses 429 incluent `Retry-After`.
 
@@ -49,26 +50,29 @@ La colonne Accès donne le rôle minimal pour les jetons utilisateur (`viewer` <
 | POST | /auth/switch-tenant | user | Body : `tenant_id`. L'appelant doit être membre du tenant cible, sinon 404. Révoque la famille courante et renvoie une nouvelle paire de jetons. |
 | POST | /auth/change-password | user | Body : `current_password`, `new_password`. 5 par 15 min par utilisateur. Incrémente `token_version`, révoque toutes les familles et renvoie une nouvelle paire de jetons, ce qui garde l'appelant connecté. Un mot de passe actuel erroné reçoit un 403 `invalid_password`. |
 | GET | /auth/me | user | Utilisateur, tenant actif, rôle, memberships (avec le nom des tenants). |
-| POST | /invitations/accept | user | Body : jeton d'invitation. Accepté seulement si l'email de l'utilisateur connecté est égal à l'email invité. |
+| POST | /invitations/accept | user | Body : `token`. 10 par 15 min par utilisateur. Un jeton inconnu, révoqué, expiré ou déjà accepté, un email invité différent de celui de l'utilisateur (comparé sans tenir compte de la casse) et un tenant supprimé reçoivent tous le même 404 `invitation_invalid`. Un utilisateur déjà membre du tenant reçoit un 409 `already_member`. Renvoie 200 avec `{tenant_id, role}`, puis l'utilisateur appelle `/auth/switch-tenant` pour travailler dans ce tenant. |
 
 Login, refresh, switch-tenant et change-password renvoient `{"data": {"access_token": "...", "token_type": "bearer", "expires_in": 900}}` et posent le cookie de rafraîchissement : `agentops_refresh`, `HttpOnly`, `Secure`, `SameSite=Strict`, `Path=/api/v1/auth`, `Max-Age` 14 jours. Quand le hachage des mots de passe est saturé, les routes login, register et change-password répondent 503 avec `Retry-After`. Quand Redis est indisponible, les compartiments d'auth répondent 503 `rate_limiter_unavailable`.
 
 ### Administration du tenant
 | Méthode | Chemin | Accès |
 | - | - | - |
-| GET | /tenant | viewer |
-| PATCH | /tenant | admin pour la rétention et la configuration du masquage. Owner pour `allowed_providers` et les quotas. |
-| DELETE | /tenant | owner. Le body doit reprendre le slug du tenant. |
-| GET | /tenant/members | admin |
-| PATCH | /tenant/members/{user_id} | admin. Le rôle actuel de la cible et le nouveau rôle doivent tous deux être ≤ au rôle de l'appelant. Seuls les owners peuvent modifier les lignes owner. Le dernier owner ne peut pas être rétrogradé. |
-| DELETE | /tenant/members/{user_id} | admin, mêmes règles. Révoque les familles de jetons de rafraîchissement du membre pour ce tenant et signale les clés d'API qu'il a créées. |
-| POST | /tenant/transfer-ownership | owner |
-| POST | /invitations | admin. Renvoie 202 avec le même body, que l'email ait un compte ou non. Le jeton d'invitation n'est affiché qu'une fois et se transmet hors bande (pas d'envoi d'email en v1). Rôle ≤ au rôle de l'appelant, et on ne peut pas inviter un owner. |
-| GET / DELETE | /invitations, /invitations/{id} | admin |
-| GET | /api-keys | admin. Pagination par clé, triée par `created_at` puis `id`, en ordre décroissant. Un curseur invalide reçoit un 422. |
+| GET | /tenant | viewer / read. Renvoie `id`, `name`, `slug`, `is_demo`, `retention_days`, `redaction_config`, `allowed_providers`, `quotas` et `created_at`. |
+| PATCH | /tenant | admin. Champs : `name`, `retention_days` (1 à 3650), `redaction_config` (`denied_keys` et `allowed_keys` : jusqu'à 100 noms de 1 à 64 caractères imprimables chacun ; `redact_emails` et `redact_phones` : booléens), `allowed_providers` (un sous-ensemble de `mock`, `openai` et `anthropic`, sans doublon), `quotas` (`max_concurrent_runs` de 1 à 1000, `max_tokens_per_day` de 1 à 10^12, `max_cost_usd_per_day` supérieur à 0 et au plus 1000000 avec 6 décimales au plus, renvoyé sous forme de chaîne). Modifier `allowed_providers` ou `quotas` exige owner : un admin reçoit un 403 et rien n'est appliqué. Les types sont stricts : `true` ou `"5"` pour un entier et `"yes"` pour un booléen reçoivent un 422, comme les champs inconnus et les valeurs null. `redaction_config` et `quotas` remplacent l'objet stocké en entier. Renvoie 200 avec le tenant. Seuls les champs dont la valeur change sont écrits et audités : un PATCH qui ne change rien n'écrit aucune ligne d'audit. |
+| DELETE | /tenant | owner. Body : `slug`, qui doit être égal au slug du tenant (422 `slug_mismatch` sinon). Renseigne `deleted_at`, révoque tous les jetons de rafraîchissement du tenant et renvoie 202 sans body. Tous les identifiants du tenant reçoivent ensuite un 401. La tâche de purge et le crypto-effacement arrivent plus tard avec le worker. |
+| GET | /tenant/members | admin. Pagination par clé. Chaque élément contient `user_id`, `email`, `display_name`, `role` et `created_at`. |
+| PATCH | /tenant/members/{user_id} | admin. Body : `role`. Le rôle actuel de la cible et le nouveau rôle doivent tous deux être ≤ au rôle de l'appelant (403 sinon) : seuls les owners modifient ou retirent une ligne owner, ou donnent le rôle owner. Le dernier owner ne peut pas être rétrogradé (409 `last_owner`). Un utilisateur inconnu ou d'un autre tenant reçoit un 404. Rétrograder un membre révoque ses invitations en attente dont le rôle dépasse le nouveau rôle. Renvoie 200 avec l'élément du membre. |
+| DELETE | /tenant/members/{user_id} | admin, mêmes règles. Le dernier owner ne peut pas être retiré (409 `last_owner`). Supprime le membership, renseigne `creator_removed_at` sur les clés d'API que le membre a créées dans ce tenant, révoque ses invitations en attente et ses jetons de rafraîchissement pour ce tenant. Renvoie 204. |
+| POST | /tenant/transfer-ownership | owner. Body : `user_id`, qui doit désigner un autre membre du tenant (404 sinon, 422 pour l'appelant lui-même). Dans une seule transaction, la cible devient owner et l'appelant devient admin. Renvoie 204. |
+| POST | /invitations | admin. Body : `email`, `role` (`admin`, `member` ou `viewer`, donc au plus le rôle d'un appelant admin ; `owner` reçoit un 422). Un email déjà membre de ce tenant reçoit un 409 `already_member`. Inviter de nouveau un email révoque son invitation en attente, et une invitation concurrente du même email reçoit un 409 `invitation_pending`. Renvoie 202 avec `{id, email, role, expires_at, token}`, avec la même forme que l'email ait un compte ou non. Le jeton n'est affiché qu'une fois et se transmet hors bande (pas d'envoi d'email en v1). 100 par heure par tenant. |
+| GET | /invitations | admin. Pagination par clé, triée par `created_at` puis `id`, en ordre décroissant. Chaque élément contient `id`, `email`, `role`, `invited_by`, `created_at`, `expires_at` et `status` (`pending`, `accepted`, `revoked` ou `expired`), jamais le hash du jeton. |
+| DELETE | /invitations/{id} | admin. Révoque l'invitation et renvoie 204. Idempotent. Une invitation acceptée reçoit un 409 `invitation_accepted`, et l'invitation d'un autre tenant reçoit un 404. |
+| GET | /api-keys | admin. Pagination par clé, triée par `created_at` puis `id`, en ordre décroissant. Un curseur invalide reçoit un 422. Chaque clé affiche `creator_removed_at`, renseigné quand son créateur est retiré du tenant. |
 | POST | /api-keys | admin. Body : `name` (1 à 100 caractères), `scopes` (un sous-ensemble non vide de `ingest` et `read`), `expires_at` facultatif et dans le futur. Renvoie 201 avec la clé complète, affichée une seule fois. |
 | DELETE | /api-keys/{id} | admin. Révoque la clé et renvoie 204. Idempotent. La clé d'un autre tenant reçoit un 404. |
-| GET | /audit-logs | admin |
+| GET | /audit-logs | admin. Seulement les lignes du tenant (RLS). Pagination par clé, triée par `created_at` puis `id`, en ordre décroissant. Filtre `action` facultatif (égalité exacte). Chaque élément contient `id`, `action`, `actor_user_id`, `actor_api_key_id`, `target_type`, `target_id`, `ip`, `user_agent`, `details` et `created_at`. |
+
+Quand Redis est indisponible, les compartiments de création et d'acceptation d'invitation répondent 503 `rate_limiter_unavailable`.
 
 ### Agents
 | Méthode | Chemin | Accès |

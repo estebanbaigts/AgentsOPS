@@ -6,7 +6,7 @@ Base path: `/api/v1`. JSON only. Once the API is implemented, the OpenAPI docume
 
 Two kinds of credentials authenticate requests:
 - UI: `Authorization: Bearer <access JWT>` (15 min). `POST /auth/refresh` reads the httpOnly `agentops_refresh` cookie (`Secure`, `SameSite=Strict`, path `/api/v1/auth`) and requires the header `X-AgentOps-Client: web`. That header forces a CORS preflight, and CORS allows only the UI origin.
-- SDK and machines: `Authorization: Bearer aok_<prefix>_<secret>` (API key). Scopes are `ingest` (write executions, spans and completions) and `read` (read endpoints). API keys cannot call the member, invitation, key and tenant administration endpoints. A request to any `/auth` route that carries an `aok_` key as its bearer gets 403, public routes included.
+- SDK and machines: `Authorization: Bearer aok_<prefix>_<secret>` (API key). Scopes are `ingest` (write executions, spans and completions) and `read` (read endpoints). API keys cannot call the member, invitation, key, audit log and tenant administration endpoints, except `GET /tenant` with the `read` scope. A request to any `/auth` route that carries an `aok_` key as its bearer gets 403, public routes included.
 
 The tenant always comes from the credential. No endpoint accepts `tenant_id` in a path, query or body, with two exceptions: `POST /auth/login` (optional) and `POST /auth/switch-tenant` (required). There, `tenant_id` only picks one of the caller's own memberships, and a tenant the caller is not a member of is refused. Both issue a new token pair.
 
@@ -27,6 +27,7 @@ Errors use RFC 7807 `application/problem+json`:
   "errors": [ { "loc": ["body", "name"], "msg": "..." } ] }
 ```
 - Validation errors never echo the submitted value (pydantic's `input`, `ctx` and `url` are stripped).
+- Text fields (names, emails, redaction keys, the audit log `action` filter) reject C0 and C1 control characters, line and paragraph separators and bidi overrides with 422.
 - A resource from another tenant and a missing resource both return 404, never 403, so IDs cannot be probed. 403 means the resource is yours but your role or scope does not allow the action.
 - 429 responses include `Retry-After`.
 
@@ -49,26 +50,29 @@ The Access column gives the minimum role for user tokens (`viewer` < `member` < 
 | POST | /auth/switch-tenant | user | Body: `tenant_id`. The caller must be a member of the target tenant, otherwise 404. Revokes the current family and returns a new token pair. |
 | POST | /auth/change-password | user | Body: `current_password`, `new_password`. 5 per 15 min per user. Bumps `token_version`, revokes every family and returns a new token pair, so the caller stays signed in. A wrong current password gets 403 `invalid_password`. |
 | GET | /auth/me | user | User, active tenant, role, memberships (with tenant names). |
-| POST | /invitations/accept | user | Body: invitation token. Accepted only if the logged-in user's email equals the invited email. |
+| POST | /invitations/accept | user | Body: `token`. 10 per 15 min per user. An unknown, revoked, expired or already accepted token, an invited email that differs from the user's email (compared case insensitively) and a deleted tenant all get the same 404 `invitation_invalid`. A user who is already a member of the tenant gets 409 `already_member`. Returns 200 with `{tenant_id, role}`, and the user then calls `/auth/switch-tenant` to work in that tenant. |
 
 Login, refresh, switch-tenant and change-password return `{"data": {"access_token": "...", "token_type": "bearer", "expires_in": 900}}` and set the refresh cookie: `agentops_refresh`, `HttpOnly`, `Secure`, `SameSite=Strict`, `Path=/api/v1/auth`, `Max-Age` 14 days. When password hashing is saturated, the login, register and change-password routes answer 503 with `Retry-After`. When Redis is down, the auth buckets answer 503 `rate_limiter_unavailable`.
 
 ### Tenant administration
 | Method | Path | Access |
 | - | - | - |
-| GET | /tenant | viewer |
-| PATCH | /tenant | admin for retention and redaction config. Owner for `allowed_providers` and quotas. |
-| DELETE | /tenant | owner. The body must repeat the tenant slug. |
-| GET | /tenant/members | admin |
-| PATCH | /tenant/members/{user_id} | admin. The target's current role and the new role must both be ≤ the caller's role. Only owners can change owner rows. The last owner cannot be demoted. |
-| DELETE | /tenant/members/{user_id} | admin, same rules. Revokes the member's refresh families for this tenant and flags the API keys they created. |
-| POST | /tenant/transfer-ownership | owner |
-| POST | /invitations | admin. Returns 202 with the same body whether or not the email has an account. The invitation token is shown once and is shared out of band (no email delivery in v1). Role ≤ caller's role, and owner is not invitable. |
-| GET / DELETE | /invitations, /invitations/{id} | admin |
-| GET | /api-keys | admin. Keyset pagination ordered by `created_at` then `id`, descending. An invalid cursor gets 422. |
+| GET | /tenant | viewer / read. Returns `id`, `name`, `slug`, `is_demo`, `retention_days`, `redaction_config`, `allowed_providers`, `quotas` and `created_at`. |
+| PATCH | /tenant | admin. Fields: `name`, `retention_days` (1 to 3650), `redaction_config` (`denied_keys` and `allowed_keys`: up to 100 names of 1 to 64 printable characters each; `redact_emails` and `redact_phones`: booleans), `allowed_providers` (a subset of `mock`, `openai` and `anthropic`, with no repeats), `quotas` (`max_concurrent_runs` 1 to 1000, `max_tokens_per_day` 1 to 10^12, `max_cost_usd_per_day` above 0 and at most 1000000 with at most 6 decimals, returned as a string). Changing `allowed_providers` or `quotas` needs owner: an admin gets 403 and nothing is applied. Types are strict, so `true` or `"5"` for an integer and `"yes"` for a boolean get 422, and so do unknown fields and null values. `redaction_config` and `quotas` replace the stored object as a whole. Returns 200 with the tenant. Only the fields whose value changes are written and audited, so a PATCH that changes nothing writes no audit row. |
+| DELETE | /tenant | owner. Body: `slug`, which must equal the tenant's slug (422 `slug_mismatch` otherwise). Sets `deleted_at`, revokes every refresh token of the tenant and returns 202 with no body. Every credential of the tenant then gets 401. The purge job and crypto-shredding come later with the worker. |
+| GET | /tenant/members | admin. Keyset pagination. Each item has `user_id`, `email`, `display_name`, `role` and `created_at`. |
+| PATCH | /tenant/members/{user_id} | admin. Body: `role`. The target's current role and the new role must both be ≤ the caller's role (403 otherwise), so only owners change or remove an owner row or grant owner. The last owner cannot be demoted (409 `last_owner`). An unknown user or a user of another tenant gets 404. Demoting a member revokes their pending invitations whose role is above the new role. Returns 200 with the member item. |
+| DELETE | /tenant/members/{user_id} | admin, same rules. The last owner cannot be removed (409 `last_owner`). Deletes the membership, sets `creator_removed_at` on the API keys the member created in this tenant, revokes their pending invitations and their refresh tokens for this tenant. Returns 204. |
+| POST | /tenant/transfer-ownership | owner. Body: `user_id`, which must be another member of the tenant (404 otherwise, 422 for the caller). In one transaction the target becomes owner and the caller becomes admin. Returns 204. |
+| POST | /invitations | admin. Body: `email`, `role` (`admin`, `member` or `viewer`, so at most an admin caller's own role; `owner` gets 422). An email that is already a member of this tenant gets 409 `already_member`. Inviting an email again revokes its pending invitation, and a concurrent invitation of the same email gets 409 `invitation_pending`. Returns 202 with `{id, email, role, expires_at, token}`, with the same shape whether or not the email has an account. The token is shown once and is shared out of band (no email delivery in v1). 100 per hour per tenant. |
+| GET | /invitations | admin. Keyset pagination ordered by `created_at` then `id`, descending. Each item has `id`, `email`, `role`, `invited_by`, `created_at`, `expires_at` and `status` (`pending`, `accepted`, `revoked` or `expired`), never the token hash. |
+| DELETE | /invitations/{id} | admin. Revokes the invitation and returns 204. Idempotent. An accepted invitation gets 409 `invitation_accepted`, and another tenant's invitation gets 404. |
+| GET | /api-keys | admin. Keyset pagination ordered by `created_at` then `id`, descending. An invalid cursor gets 422. Each key shows `creator_removed_at`, set when its creator is removed from the tenant. |
 | POST | /api-keys | admin. Body: `name` (1 to 100 characters), `scopes` (a non empty subset of `ingest` and `read`), optional `expires_at` in the future. Returns 201 with the full key, shown once. |
 | DELETE | /api-keys/{id} | admin. Revokes the key and returns 204. Idempotent. Another tenant's key gets 404. |
-| GET | /audit-logs | admin |
+| GET | /audit-logs | admin. The tenant's rows only (RLS). Keyset pagination ordered by `created_at` then `id`, descending. Optional `action` filter (exact match). Each item has `id`, `action`, `actor_user_id`, `actor_api_key_id`, `target_type`, `target_id`, `ip`, `user_agent`, `details` and `created_at`. |
+
+When Redis is down, the invitation creation and accept buckets answer 503 `rate_limiter_unavailable`.
 
 ### Agents
 | Method | Path | Access |
