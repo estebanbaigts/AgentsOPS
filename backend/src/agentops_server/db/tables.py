@@ -1,7 +1,8 @@
 """SQLAlchemy Core tables for runtime queries.
 
-Core tables, not ORM classes: column grants hide users.password_hash and
-api_keys.secret_hash from agentops_app, so every select must list its columns.
+Core tables, not ORM classes: column grants hide users.password_hash,
+api_keys.secret_hash and invitations.token_hash from agentops_app, so every
+select must list its columns.
 The migrations own the DDL; these definitions only describe it.
 """
 
@@ -92,6 +93,23 @@ api_keys = Table(
     Column("expires_at", DateTime(timezone=True)),
     Column("revoked_at", DateTime(timezone=True)),
     Column("last_used_at", DateTime(timezone=True)),
+    Column("creator_removed_at", DateTime(timezone=True)),
+)
+
+invitations = Table(
+    "invitations",
+    metadata,
+    Column("id", Uuid, primary_key=True),
+    Column("tenant_id", Uuid, ForeignKey("tenants.id"), nullable=False),
+    Column("email", CITEXT, nullable=False),
+    Column("role", Text, nullable=False),
+    Column("token_hash", LargeBinary, nullable=False),
+    Column("invited_by", Uuid, ForeignKey("users.id")),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    Column("expires_at", DateTime(timezone=True), nullable=False),
+    Column("accepted_at", DateTime(timezone=True)),
+    Column("accepted_by", Uuid, ForeignKey("users.id")),
+    Column("revoked_at", DateTime(timezone=True)),
 )
 
 audit_logs = Table(

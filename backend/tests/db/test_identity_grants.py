@@ -119,8 +119,8 @@ APP_FORBIDDEN = [
     "DELETE FROM users",
     "INSERT INTO memberships (tenant_id, user_id, role) "
     "VALUES (gen_random_uuid(), gen_random_uuid(), 'owner')",
-    "UPDATE memberships SET role = 'owner'",
-    "DELETE FROM memberships",
+    "UPDATE memberships SET created_at = now()",
+    "UPDATE memberships SET user_id = gen_random_uuid()",
     "SELECT id FROM refresh_tokens",
     "INSERT INTO refresh_tokens (id) VALUES (gen_random_uuid())",
     "UPDATE refresh_tokens SET revoked_at = now()",
@@ -352,3 +352,205 @@ async def test_rls_is_forced_and_refresh_tokens_have_no_policy(admin: AsyncConne
         text("SELECT count(*) FROM pg_policies WHERE tablename = 'refresh_tokens'")
     )
     assert policies == 0
+
+
+@pytest.fixture
+async def invitations(admin: AsyncConnection, identity: Identity) -> tuple[UUID, UUID]:
+    """One pending invitation per tenant, for the same email."""
+    ids = (uuid7(), uuid7())
+    for invitation, tenant, user, token in (
+        (ids[0], identity.acme, identity.alice, b"inv-a"),
+        (ids[1], identity.globex, identity.bob, b"inv-g"),
+    ):
+        await _insert(
+            admin,
+            "INSERT INTO invitations (id, tenant_id, email, role, token_hash, invited_by, "
+            "expires_at) VALUES (:id, :t, 'dan@example.com', 'member', :h, :u, "
+            "now() + interval '7 days')",
+            id=invitation,
+            t=tenant,
+            h=token,
+            u=user,
+        )
+    await admin.commit()
+    return ids
+
+
+APP_FORBIDDEN_0003 = [
+    "SELECT token_hash FROM invitations",
+    "SELECT * FROM invitations",
+    "UPDATE invitations SET email = 'x@y.z'",
+    "UPDATE invitations SET role = 'admin'",
+    "UPDATE invitations SET token_hash = 'x'::bytea",
+    "UPDATE invitations SET expires_at = now()",
+    "UPDATE invitations SET accepted_at = now()",
+    "UPDATE invitations SET accepted_by = gen_random_uuid()",
+    "DELETE FROM invitations",
+    "UPDATE api_keys SET created_by = NULL",
+    "UPDATE tenants SET slug = 'other'",
+    "UPDATE tenants SET is_demo = true",
+    "UPDATE tenants SET created_at = now()",
+    "DELETE FROM tenants",
+]
+
+AUTH_FORBIDDEN_0003 = [
+    "INSERT INTO invitations (id) VALUES (gen_random_uuid())",
+    "UPDATE invitations SET revoked_at = now()",
+    "UPDATE invitations SET email = 'x@y.z'",
+    "UPDATE invitations SET role = 'admin'",
+    "UPDATE invitations SET token_hash = 'x'::bytea",
+    "UPDATE invitations SET expires_at = now()",
+    "DELETE FROM invitations",
+    "UPDATE api_keys SET creator_removed_at = now()",
+    "UPDATE tenants SET deleted_at = now()",
+    "UPDATE memberships SET role = 'owner'",
+]
+
+
+@pytest.mark.parametrize("sql", APP_FORBIDDEN_0003)
+async def test_app_role_forbidden_0003(
+    database: Database, identity: Identity, invitations: tuple[UUID, UUID], sql: str
+) -> None:
+    await _rejected(_app(database, identity), sql, "permission denied")
+
+
+@pytest.mark.parametrize("sql", AUTH_FORBIDDEN_0003)
+async def test_auth_role_forbidden_0003(
+    database: Database, identity: Identity, invitations: tuple[UUID, UUID], sql: str
+) -> None:
+    await _rejected(database.auth_session, sql, "permission denied")
+
+
+async def test_app_invitations_are_tenant_scoped(
+    database: Database, identity: Identity, invitations: tuple[UUID, UUID]
+) -> None:
+    app = _app(database, identity)
+    acme_invitation, globex_invitation = invitations
+    rows = await _rows(
+        app,
+        "SELECT id, tenant_id, email, role, invited_by, created_at, expires_at, accepted_at, "
+        "accepted_by, revoked_at FROM invitations",
+    )
+    assert [row.id for row in rows] == [acme_invitation]
+
+    revoke = "UPDATE invitations SET revoked_at = now() WHERE id = :id"
+    assert await _rowcount(app, revoke, id=globex_invitation) == 0
+    assert await _rowcount(app, revoke, id=acme_invitation) == 1
+
+    insert = (
+        "INSERT INTO invitations (id, tenant_id, email, role, token_hash, expires_at) "
+        "VALUES (:id, :t, 'eve@example.com', 'viewer', :h, now())"
+    )
+    assert await _rowcount(app, insert, id=uuid7(), t=identity.acme, h=b"new-a") == 1
+    await _rejected(app, insert, "row-level security", id=uuid7(), t=identity.globex, h=b"new-g")
+
+
+async def test_app_member_and_tenant_updates_are_tenant_scoped(
+    database: Database, identity: Identity
+) -> None:
+    app = _app(database, identity)
+    for sql in (
+        "UPDATE memberships SET role = 'admin' WHERE user_id = :u",
+        "DELETE FROM memberships WHERE user_id = :u",
+    ):
+        assert await _rowcount(app, sql, u=identity.bob) == 0
+        assert await _rowcount(app, sql, u=identity.alice) == 1
+
+    deleted = "UPDATE tenants SET deleted_at = now() WHERE id = :id"
+    assert await _rowcount(app, deleted, id=identity.globex) == 0
+    assert await _rowcount(app, deleted, id=identity.acme) == 1
+
+    flag = "UPDATE api_keys SET creator_removed_at = now() WHERE id = :id"
+    assert await _rowcount(app, flag, id=identity.globex_key) == 0
+    assert await _rowcount(app, flag, id=identity.acme_key) == 1
+    flagged = await _rows(app, "SELECT id, creator_removed_at FROM api_keys")
+    assert [(row.id, row.creator_removed_at is not None) for row in flagged] == [
+        (identity.acme_key, True)
+    ]
+
+
+async def test_auth_reads_and_accepts_invitations(
+    database: Database, identity: Identity, invitations: tuple[UUID, UUID]
+) -> None:
+    auth = database.auth_session
+    rows = await _rows(auth, "SELECT id, token_hash FROM invitations")
+    assert {row.id for row in rows} == set(invitations)
+    accept = "UPDATE invitations SET accepted_at = now(), accepted_by = :u WHERE id = :id"
+    assert await _rowcount(auth, accept, u=identity.carol, id=invitations[1]) == 1
+
+
+async def test_invitation_constraints(
+    database: Database,
+    admin: AsyncConnection,
+    identity: Identity,
+    invitations: tuple[UUID, UUID],
+) -> None:
+    app = _app(database, identity)
+    insert = (
+        "INSERT INTO invitations (id, tenant_id, email, role, token_hash, expires_at) "
+        "VALUES (:id, :t, :e, :r, :h, now())"
+    )
+    await _rejected(
+        app,
+        insert,
+        "invitations_role_valid",
+        id=uuid7(),
+        t=identity.acme,
+        e="x@y.z",
+        r="owner",
+        h=b"1",
+    )
+    await _rejected(
+        app,
+        insert,
+        "invitations_pending_email",
+        id=uuid7(),
+        t=identity.acme,
+        e="DAN@example.com",
+        r="viewer",
+        h=b"2",
+    )
+    await _rejected(
+        app,
+        insert,
+        "invitations_token_hash_key",
+        id=uuid7(),
+        t=identity.acme,
+        e="x@y.z",
+        r="viewer",
+        h=b"inv-g",
+    )
+    # Once the pending one is revoked, the same email can be invited again.
+    revoke = "UPDATE invitations SET revoked_at = now() WHERE id = :id"
+    assert await _rowcount(app, revoke, id=invitations[0]) == 1
+    assert (
+        await _rowcount(
+            app, insert, id=uuid7(), t=identity.acme, e="dan@example.com", r="admin", h=b"3"
+        )
+        == 1
+    )
+
+    await admin.execute(text("DELETE FROM users WHERE id = :id"), {"id": identity.bob})
+    await admin.commit()
+    invited_by = await admin.scalar(
+        text("SELECT invited_by FROM invitations WHERE id = :id"), {"id": invitations[1]}
+    )
+    assert invited_by is None
+    await admin.execute(text("DELETE FROM tenants WHERE id = :id"), {"id": identity.globex})
+    await admin.commit()
+    left = await admin.scalar(
+        text("SELECT count(*) FROM invitations WHERE tenant_id = :t"), {"t": identity.globex}
+    )
+    assert left == 0
+
+
+async def test_invitations_rls_is_forced(admin: AsyncConnection) -> None:
+    row = (
+        await admin.execute(
+            text(
+                "SELECT relrowsecurity, relforcerowsecurity FROM pg_class "
+                "WHERE relname = 'invitations'"
+            )
+        )
+    ).one()
+    assert (row.relrowsecurity, row.relforcerowsecurity) == (True, True)
