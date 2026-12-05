@@ -3,11 +3,13 @@
 import base64
 import binascii
 import json
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import Annotated, Any, Final
 from uuid import UUID
 
 from fastapi import Query
+from sqlalchemy import Row
 
 from agentops_server.core.errors import ValidationFailedError
 
@@ -40,6 +42,17 @@ def decode_cursor(cursor: str) -> tuple[datetime, UUID]:
     except (binascii.Error, ValueError, TypeError, UnicodeError, OverflowError):
         raise invalid from None
     return created_at, row_id
+
+
+def split_page(
+    rows: Sequence[Row[*tuple[Any, ...]]], limit: int, id_key: str = "id"
+) -> tuple[list[dict[str, Any]], str | None]:
+    """Rows fetched with limit + 1: the first limit rows, and a cursor when more remain."""
+    items = [dict(row._mapping) for row in rows[:limit]]
+    if len(rows) <= limit:
+        return items, None
+    last = rows[limit - 1]._mapping
+    return items, encode_cursor(last["created_at"], last[id_key])
 
 
 def page(items: list[dict[str, Any]], next_cursor: str | None, limit: int) -> dict[str, Any]:

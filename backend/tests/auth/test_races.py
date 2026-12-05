@@ -6,7 +6,7 @@ from typing import Any
 
 import pytest
 from fastapi import FastAPI
-from httpx import ASGITransport, AsyncClient, Response
+from httpx import AsyncClient, Response
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection
 
@@ -17,8 +17,10 @@ from tests.conftest import (
     REFRESH_HEADERS,
     FakeClock,
     bearer,
+    new_client,
     post_with_cookie,
     register_user,
+    wait_for_lock_waiter,
 )
 
 REFRESH = "/api/v1/auth/refresh"
@@ -40,25 +42,6 @@ def _pause_first_refresh(monkeypatch: pytest.MonkeyPatch) -> tuple[asyncio.Event
 
     monkeypatch.setattr(service, "fetch_membership_state", paused)
     return entered, release
-
-
-async def _wait_for_lock_waiter(admin: AsyncConnection) -> None:
-    for _ in range(200):
-        waiting = await admin.scalar(
-            text(
-                "SELECT count(*) FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid "
-                "WHERE NOT l.granted AND a.datname = current_database()"
-            )
-        )
-        await admin.rollback()
-        if waiting:
-            return
-        await asyncio.sleep(0.02)
-    raise AssertionError("the revoker never waited on a lock")
-
-
-def _client(app: FastAPI) -> AsyncClient:
-    return AsyncClient(transport=ASGITransport(app=app), base_url="https://testserver")
 
 
 def _logout_all(c: AsyncClient, reg: dict[str, Any]) -> Any:
@@ -96,7 +79,7 @@ async def test_revocation_catches_a_refresh_in_flight(
     monkeypatch: pytest.MonkeyPatch,
     revoke: Callable[[AsyncClient, dict[str, Any]], Any],
 ) -> None:
-    async with _client(app) as c1, _client(app) as c2, _client(app) as c3:
+    async with new_client(app) as c1, new_client(app) as c2, new_client(app) as c3:
         reg = await register_user(c1)
         entered, release = _pause_first_refresh(monkeypatch)
         refreshing = asyncio.create_task(
@@ -104,7 +87,7 @@ async def test_revocation_catches_a_refresh_in_flight(
         )
         await entered.wait()
         revoking = asyncio.create_task(revoke(c2, reg))
-        await _wait_for_lock_waiter(admin)
+        await wait_for_lock_waiter(admin)
         release.set()
         refreshed: Response = await refreshing
         revoked: Response = await revoking
@@ -117,7 +100,7 @@ async def test_revocation_catches_a_refresh_in_flight(
 async def test_reuse_detection_revokes_a_token_rotated_concurrently(
     app: FastAPI, admin: AsyncConnection, clock: FakeClock, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    async with _client(app) as c1, _client(app) as c2, _client(app) as c3:
+    async with new_client(app) as c1, new_client(app) as c2, new_client(app) as c3:
         reg = await register_user(c1)
         r0 = reg["refresh_token"]
         r1 = (await post_with_cookie(c1, REFRESH, r0, REFRESH_HEADERS)).cookies["agentops_refresh"]
@@ -126,7 +109,7 @@ async def test_reuse_detection_revokes_a_token_rotated_concurrently(
         legit = asyncio.create_task(post_with_cookie(c1, REFRESH, r1, REFRESH_HEADERS))
         await entered.wait()
         replay = asyncio.create_task(post_with_cookie(c2, REFRESH, r0, REFRESH_HEADERS))
-        await _wait_for_lock_waiter(admin)
+        await wait_for_lock_waiter(admin)
         release.set()
         legit_response: Response = await legit
         assert (await replay).status_code == 401
@@ -161,7 +144,7 @@ def _pause_first_verify(monkeypatch: pytest.MonkeyPatch) -> tuple[asyncio.Event,
 async def test_login_with_the_old_password_loses_to_a_password_change(
     app: FastAPI, admin: AsyncConnection, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    async with _client(app) as c1, _client(app) as c2:
+    async with new_client(app) as c1, new_client(app) as c2:
         reg = await register_user(c1)
         entered, release = _pause_first_verify(monkeypatch)
         attempt = asyncio.create_task(
@@ -191,7 +174,7 @@ async def test_overlapping_logins_both_succeed_while_rehashing(
     app: FastAPI, admin: AsyncConnection, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     login = {"email": "owner@example.com", "password": PASSWORD}
-    async with _client(app) as c1, _client(app) as c2:
+    async with new_client(app) as c1, new_client(app) as c2:
         await register_user(c1)
         monkeypatch.setattr(service, "needs_rehash", lambda _hash: True)
         entered, release = _pause_first_verify(monkeypatch)

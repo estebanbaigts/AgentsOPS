@@ -4,6 +4,7 @@ Passwords come from the same variables as deploy/dev/.env (the Makefile exports 
 AGENTOPS_TEST_DB_NAME and AGENTOPS_TEST_REDIS_DB let several runs work in parallel.
 """
 
+import asyncio
 import os
 import secrets
 from collections.abc import AsyncIterator
@@ -166,6 +167,11 @@ async def client(app: FastAPI) -> AsyncIterator[AsyncClient]:
         yield ac
 
 
+def new_client(app: FastAPI) -> AsyncClient:
+    """A second client with its own cookie jar, for concurrent requests."""
+    return AsyncClient(transport=ASGITransport(app=app), base_url="https://testserver")
+
+
 PASSWORD = "correct horse battery staple"
 REFRESH_HEADERS = {"X-AgentOps-Client": "web"}
 
@@ -197,3 +203,19 @@ async def post_with_cookie(
     client.cookies.clear()
     cookie = {"Cookie": f"agentops_refresh={refresh_token}"}
     return await client.post(path, headers={**cookie, **(headers or {})}, **kwargs)
+
+
+async def wait_for_lock_waiter(admin: AsyncConnection, count: int = 1) -> None:
+    """Returns once count sessions of the test database wait on a lock."""
+    for _ in range(200):
+        waiting = await admin.scalar(
+            text(
+                "SELECT count(*) FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid "
+                "WHERE NOT l.granted AND a.datname = current_database()"
+            )
+        )
+        await admin.rollback()
+        if waiting >= count:
+            return
+        await asyncio.sleep(0.02)
+    raise AssertionError("no session ever waited on a lock")

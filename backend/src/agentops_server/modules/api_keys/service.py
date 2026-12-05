@@ -8,7 +8,7 @@ from sqlalchemy import insert, select, tuple_, update
 
 from agentops_server.core.errors import NotFoundError, ValidationFailedError
 from agentops_server.core.ids import uuid7
-from agentops_server.core.pagination import decode_cursor, encode_cursor
+from agentops_server.core.pagination import decode_cursor, split_page
 from agentops_server.db.tables import api_keys
 from agentops_server.modules.context import RequestContext
 from agentops_server.security.api_keys import generate_api_key
@@ -28,6 +28,7 @@ _PUBLIC_COLUMNS = (
     api_keys.c.expires_at,
     api_keys.c.revoked_at,
     api_keys.c.last_used_at,
+    api_keys.c.creator_removed_at,
 )
 
 
@@ -93,11 +94,7 @@ async def list_keys(
         query = query.where(tuple_(api_keys.c.created_at, api_keys.c.id) < decode_cursor(cursor))
     async with ctx.db.tenant_session(principal.tenant_id) as session:
         rows = (await session.execute(query)).all()
-    items = [dict(row._mapping) for row in rows[:limit]]
-    if len(rows) <= limit:
-        return items, None
-    last = rows[limit - 1]
-    return items, encode_cursor(last.created_at, last.id)
+    return split_page(rows, limit)
 
 
 async def revoke(ctx: RequestContext, principal: Principal, key_id: UUID) -> None:

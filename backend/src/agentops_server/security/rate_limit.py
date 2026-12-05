@@ -71,6 +71,8 @@ LOGIN_EMAIL_IP: Final = Bucket("login_email_ip", 10, 900)
 LOGIN_EMAIL: Final = Bucket("login_email", 50, 900)
 REFRESH_IP: Final = Bucket("refresh_ip", 120, 60)
 CHANGE_PASSWORD_USER: Final = Bucket("change_password_user", 5, 900)
+INVITE_TENANT: Final = Bucket("invite_tenant", 100, 3600)
+ACCEPT_USER: Final = Bucket("accept_user", 10, 900)
 USER_PRINCIPAL: Final = Bucket("user", 600, 60, fail_open=True)
 API_KEY_PRINCIPAL: Final = Bucket("api_key", 1200, 60, fail_open=True)
 

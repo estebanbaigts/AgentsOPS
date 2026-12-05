@@ -32,6 +32,14 @@ class AuditAction(StrEnum):
     TENANT_SWITCHED = "auth.tenant.switched"
     API_KEY_CREATED = "api_key.created"
     API_KEY_REVOKED = "api_key.revoked"
+    MEMBER_ROLE_CHANGED = "member.role_changed"
+    MEMBER_REMOVED = "member.removed"
+    TENANT_OWNERSHIP_TRANSFERRED = "tenant.ownership_transferred"
+    TENANT_SETTINGS_UPDATED = "tenant.settings_updated"
+    TENANT_DELETED = "tenant.deleted"
+    INVITATION_CREATED = "invitation.created"
+    INVITATION_ACCEPTED = "invitation.accepted"
+    INVITATION_REVOKED = "invitation.revoked"
 
 
 def inet_or_none(ip: str | None) -> str | None:

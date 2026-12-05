@@ -44,7 +44,9 @@ from agentops_server.security.principal import (
     Principal,
     fetch_membership_state,
     invalidate_principal_cache,
+    require_user_id,
 )
+from agentops_server.security.revocation import lock_user, revoke_family, revoke_refresh_tokens
 from agentops_server.security.tokens import hash_opaque_token, issue_access_token, new_opaque_token
 
 REFRESH_TTL: Final = timedelta(days=14)
@@ -136,30 +138,6 @@ async def _new_refresh_token(
     return row_id, token
 
 
-async def _lock_user(session: AsyncSession, user_id: UUID) -> None:
-    """Serializes refresh and revocation per user: a revoke then sees every refreshed token."""
-    # NO KEY UPDATE conflicts with UPDATE users but not with the foreign key checks of inserts.
-    await session.execute(
-        select(users.c.id).where(users.c.id == user_id).with_for_update(key_share=True)
-    )
-
-
-async def _revoke_family(session: AsyncSession, ctx: RequestContext, family_id: UUID) -> None:
-    await session.execute(
-        update(refresh_tokens)
-        .where(refresh_tokens.c.family_id == family_id, refresh_tokens.c.revoked_at.is_(None))
-        .values(revoked_at=ctx.now)
-    )
-
-
-async def _revoke_all_families(session: AsyncSession, ctx: RequestContext, user_id: UUID) -> None:
-    await session.execute(
-        update(refresh_tokens)
-        .where(refresh_tokens.c.user_id == user_id, refresh_tokens.c.revoked_at.is_(None))
-        .values(revoked_at=ctx.now)
-    )
-
-
 async def _revoke_own_family(
     session: AsyncSession, ctx: RequestContext, user_id: UUID, raw_token: str | None
 ) -> None:
@@ -173,7 +151,7 @@ async def _revoke_own_family(
         )
     ).one_or_none()
     if row is not None and row.user_id == user_id:
-        await _revoke_family(session, ctx, row.family_id)
+        await revoke_family(session, ctx.now, row.family_id)
 
 
 async def register(
@@ -314,7 +292,7 @@ async def refresh(ctx: RequestContext, raw_token: str) -> IssuedSession:
         )
         if user_id is None:
             raise AuthenticationError()
-        await _lock_user(session, user_id)
+        await lock_user(session, user_id)
         row = (
             await session.execute(
                 select(
@@ -349,7 +327,7 @@ async def refresh(ctx: RequestContext, raw_token: str) -> IssuedSession:
                 and ctx.now - row.rotated_at < REFRESH_GRACE
             ):
                 raise RefreshInProgressError()
-            await _revoke_family(session, ctx, row.family_id)
+            await revoke_family(session, ctx.now, row.family_id)
             await ctx.audit(
                 session,
                 AuditAction.REFRESH_REUSE_DETECTED,
@@ -363,7 +341,7 @@ async def refresh(ctx: RequestContext, raw_token: str) -> IssuedSession:
 
         state = await fetch_membership_state(session, row.user_id, row.tenant_id)
         if state is None:
-            await _revoke_family(session, ctx, row.family_id)
+            await revoke_family(session, ctx.now, row.family_id)
             await session.commit()
             raise AuthenticationError()
 
@@ -384,16 +362,10 @@ async def refresh(ctx: RequestContext, raw_token: str) -> IssuedSession:
     )
 
 
-def _user_id(principal: Principal) -> UUID:
-    if principal.user_id is None:
-        raise PermissionDeniedError()
-    return principal.user_id
-
-
 async def logout(ctx: RequestContext, principal: Principal, raw_token: str | None) -> None:
-    user_id = _user_id(principal)
+    user_id = require_user_id(principal)
     async with ctx.db.auth_session() as session:
-        await _lock_user(session, user_id)
+        await lock_user(session, user_id)
         await _revoke_own_family(session, ctx, user_id, raw_token)
         await ctx.audit(
             session, AuditAction.LOGOUT, tenant_id=principal.tenant_id, actor_user_id=user_id
@@ -402,14 +374,14 @@ async def logout(ctx: RequestContext, principal: Principal, raw_token: str | Non
 
 
 async def logout_all(ctx: RequestContext, principal: Principal) -> None:
-    user_id = _user_id(principal)
+    user_id = require_user_id(principal)
     async with ctx.db.auth_session() as session:
         await session.execute(
             update(users)
             .where(users.c.id == user_id)
             .values(token_version=users.c.token_version + 1)
         )
-        await _revoke_all_families(session, ctx, user_id)
+        await revoke_refresh_tokens(session, ctx.now, user_id=user_id)
         await ctx.audit(
             session, AuditAction.LOGOUT_ALL, tenant_id=principal.tenant_id, actor_user_id=user_id
         )
@@ -420,7 +392,7 @@ async def logout_all(ctx: RequestContext, principal: Principal) -> None:
 async def change_password(
     ctx: RequestContext, principal: Principal, *, current_password: str, new_password: str
 ) -> IssuedSession:
-    user_id = _user_id(principal)
+    user_id = require_user_id(principal)
     async with ctx.db.auth_session() as session:
         stored = (
             await session.scalars(select(users.c.password_hash).where(users.c.id == user_id))
@@ -438,7 +410,7 @@ async def change_password(
                 .returning(users.c.token_version)
             )
         ).one()
-        await _revoke_all_families(session, ctx, user_id)
+        await revoke_refresh_tokens(session, ctx.now, user_id=user_id)
         _, refresh_token = await _new_refresh_token(session, ctx, user_id, principal.tenant_id)
         await ctx.audit(
             session,
@@ -461,9 +433,9 @@ async def change_password(
 async def switch_tenant(
     ctx: RequestContext, principal: Principal, tenant_id: UUID, raw_token: str | None
 ) -> IssuedSession:
-    user_id = _user_id(principal)
+    user_id = require_user_id(principal)
     async with ctx.db.auth_session() as session:
-        await _lock_user(session, user_id)
+        await lock_user(session, user_id)
         state = await fetch_membership_state(session, user_id, tenant_id)
         if state is None:
             # 404 whether the tenant is missing or not the caller's: existence stays hidden.
@@ -475,7 +447,6 @@ async def switch_tenant(
             AuditAction.TENANT_SWITCHED,
             tenant_id=tenant_id,
             actor_user_id=user_id,
-            details={"from_tenant_id": str(principal.tenant_id)},
         )
         await session.commit()
     return IssuedSession(
@@ -484,7 +455,7 @@ async def switch_tenant(
 
 
 async def me(ctx: RequestContext, principal: Principal) -> dict[str, Any]:
-    user_id = _user_id(principal)
+    user_id = require_user_id(principal)
     async with ctx.db.auth_session() as session:
         user = (
             await session.execute(

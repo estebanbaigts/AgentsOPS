@@ -34,6 +34,8 @@ from agentops_server.security.tokens import InvalidTokenError, decode_access_tok
 ROLE_RANKS: Final = {"viewer": 0, "member": 1, "admin": 2, "owner": 3}
 CACHE_PREFIX: Final = "ao:principal:"
 CACHE_TTL_SECONDS: Final = 5
+# Written over an invalidated entry so a request that read the old state cannot cache it back.
+STALE: Final = b"stale"
 LAST_USED_RESOLUTION: Final = timedelta(minutes=1)
 
 logger = structlog.get_logger(__name__)
@@ -52,6 +54,13 @@ class Principal:
 class MembershipState(TypedDict):
     tv: int
     role: str
+
+
+def require_user_id(principal: Principal) -> UUID:
+    """The calling user; API keys without a creator have none and are refused."""
+    if principal.user_id is None:
+        raise PermissionDeniedError()
+    return principal.user_id
 
 
 def unauthenticated() -> AuthenticationError:
@@ -80,6 +89,26 @@ async def fetch_membership_state(
     return {"tv": row.token_version, "role": row.role}
 
 
+async def require_locked_role(
+    session: AsyncSession, tenant_id: UUID, user_id: UUID, minimum: str
+) -> str:
+    """The user's current role under the tenant row lock, which every membership change takes.
+
+    The cached principal may lag a removal or demotion committed just before the lock.
+    """
+    await session.execute(
+        select(tenants.c.id).where(tenants.c.id == tenant_id).with_for_update(key_share=True)
+    )
+    role = await session.scalar(
+        select(memberships.c.role).where(
+            memberships.c.tenant_id == tenant_id, memberships.c.user_id == user_id
+        )
+    )
+    if role is None or ROLE_RANKS[role] < ROLE_RANKS[minimum]:
+        raise PermissionDeniedError()
+    return str(role)
+
+
 def _cache_key(user_id: UUID, tenant_id: UUID) -> str:
     return f"{CACHE_PREFIX}{user_id}:{tenant_id}"
 
@@ -93,23 +122,37 @@ async def _cached_membership_state(
     except RedisError:
         logger.warning("principal_cache_unavailable")
         cached = None
-    if cached is not None:
+    if cached is not None and cached != STALE:
         state: MembershipState | None = json.loads(cached)
         return state
     async with db.auth_session() as session:
         state = await fetch_membership_state(session, user_id, tenant_id)
+    if cached == STALE:
+        return state
     try:
-        await redis.set(key, json.dumps(state), ex=CACHE_TTL_SECONDS)
+        await redis.set(key, json.dumps(state), ex=CACHE_TTL_SECONDS, nx=True)
     except RedisError:
         logger.warning("principal_cache_unavailable")
     return state
 
 
 async def invalidate_principal_cache(redis: Redis, user_id: UUID) -> None:
-    """Drops the cached state of every tenant of the user, after a token_version change."""
+    """Marks every cached tenant of the user stale, after a token_version change."""
     try:
         async for key in redis.scan_iter(match=f"{CACHE_PREFIX}{user_id}:*", count=500):
-            await redis.delete(key)
+            # Overwriting keeps a removal marker alive, so a lookup in flight cannot cache back.
+            await redis.set(key, STALE, ex=CACHE_TTL_SECONDS)
+    except RedisError:
+        logger.warning("principal_cache_invalidation_failed")
+
+
+async def invalidate_membership_cache(redis: Redis, tenant_id: UUID, *user_ids: UUID) -> None:
+    """Marks these memberships stale for one TTL, after a role change, a removal or a deletion."""
+    try:
+        async with redis.pipeline(transaction=False) as pipe:
+            for user_id in user_ids:
+                pipe.set(_cache_key(user_id, tenant_id), STALE, ex=CACHE_TTL_SECONDS)
+            await pipe.execute()
     except RedisError:
         logger.warning("principal_cache_invalidation_failed")
 
