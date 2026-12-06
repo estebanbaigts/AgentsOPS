@@ -97,16 +97,21 @@ api_keys                                         # appartient au tenant ; recher
 ## Agents et exécutions
 
 ```
-agents
+agents                                           # appartient au tenant, RLS forcée
   id uuid PK, tenant_id uuid NOT NULL, UNIQUE (tenant_id, id)
-  name text NOT NULL, UNIQUE (tenant_id, name)
-  description text
+  name text NOT NULL, UNIQUE (tenant_id, name)   # CHECK de 1 à 100 caractères
+  description text                               # CHECK de 2000 caractères au plus
   source text NOT NULL CHECK (source IN ('ui','sdk'))   # 'sdk' = enregistré automatiquement à la première exécution
-  provider text NULL                             # gen_ai.system canonique ; NULL = non déclaré
-  model text NULL
+  provider text NULL                             # gen_ai.system canonique ; NULL = non déclaré ; CHECK de 1 à 64 caractères
+  model text NULL                                # CHECK de 1 à 128 caractères
   status text NOT NULL CHECK (status IN ('active','inactive'))
-  config jsonb NOT NULL DEFAULT '{}'             # non secret, validé, masqué ; ni URL ni identifiants
+  config jsonb NOT NULL DEFAULT '{}' CHECK (jsonb_typeof(config) = 'object')   # non secret ; l'API refuse les URL et les secrets
   created_at, updated_at timestamptz
+  INDEX (tenant_id, created_at DESC, id DESC)
+  INDEX (tenant_id, name text_pattern_ops)       # filtre par préfixe du nom (q)
+  # les CHECK de longueur reprennent les limites de l'API
+  # agentops_app : SELECT, INSERT, UPDATE (name, description, provider, model, status, config, updated_at) ; pas de DELETE
+  # agentops_auth : aucun droit
   # les statistiques (nombre, taux de succès, dernière exécution, coût) sont calculées à partir des exécutions
 
 workflows

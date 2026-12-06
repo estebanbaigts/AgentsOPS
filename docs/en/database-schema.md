@@ -97,16 +97,21 @@ api_keys                                         # tenant-owned; lookup by prefi
 ## Agents and executions
 
 ```
-agents
+agents                                           # tenant-owned, forced RLS
   id uuid PK, tenant_id uuid NOT NULL, UNIQUE (tenant_id, id)
-  name text NOT NULL, UNIQUE (tenant_id, name)
-  description text
+  name text NOT NULL, UNIQUE (tenant_id, name)   # CHECK 1 to 100 characters
+  description text                               # CHECK at most 2000 characters
   source text NOT NULL CHECK (source IN ('ui','sdk'))   # 'sdk' = auto-registered on first execution
-  provider text NULL                             # canonical gen_ai.system; NULL = not declared
-  model text NULL
+  provider text NULL                             # canonical gen_ai.system; NULL = not declared; CHECK 1 to 64 characters
+  model text NULL                                # CHECK 1 to 128 characters
   status text NOT NULL CHECK (status IN ('active','inactive'))
-  config jsonb NOT NULL DEFAULT '{}'             # non-secret, validated, redacted; no URLs/credentials
+  config jsonb NOT NULL DEFAULT '{}' CHECK (jsonb_typeof(config) = 'object')   # non-secret; the API rejects URLs and secrets
   created_at, updated_at timestamptz
+  INDEX (tenant_id, created_at DESC, id DESC)
+  INDEX (tenant_id, name text_pattern_ops)       # name prefix filter (q)
+  # the length CHECKs mirror the API limits
+  # agentops_app: SELECT, INSERT, UPDATE (name, description, provider, model, status, config, updated_at); no DELETE
+  # agentops_auth: no grant
   # statistics (count, success rate, last execution, cost) are computed from executions
 
 workflows

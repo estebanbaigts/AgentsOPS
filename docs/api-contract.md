@@ -77,11 +77,19 @@ Quand Redis est indisponible, les compartiments de création et d'acceptation d'
 ### Agents
 | Méthode | Chemin | Accès |
 | - | - | - |
-| POST | /agents | member |
-| GET | /agents | viewer / read. Filtres : `status`, `provider`, `source`, `q` (préfixe du nom). |
-| GET | /agents/{agent_id} | viewer / read. Inclut des statistiques calculées : exécutions, taux de succès, dernière exécution, latence moyenne, coût. |
-| PATCH | /agents/{agent_id} | member |
-| POST | /agents/{agent_id}/activate, /deactivate | member |
+| POST | /agents | member. Body : `name` (1 à 100 caractères), `description` facultative (2000 caractères au plus, retours à la ligne et tabulations acceptés), `provider`, `model` (1 à 128 caractères imprimables) et `config` (un objet JSON, `{}` par défaut). Crée l'agent avec `source = ui` et `status = active` et renvoie 201 avec l'élément. Un nom déjà utilisé dans le tenant reçoit un 409 `agent_name_taken`. |
+| GET | /agents | viewer / read. Pagination par clé, triée par `created_at` puis `id`, en ordre décroissant. Filtres : `status`, `provider`, `source`, `q` (un préfixe du nom pris littéralement et sensible à la casse : `%` et `_` ne correspondent qu'à eux-mêmes). Chaque élément contient `id`, `name`, `description`, `source`, `provider`, `model`, `status`, `config`, `created_at` et `updated_at`. |
+| GET | /agents/{agent_id} | viewer / read. Renvoie l'élément. Un agent inconnu ou d'un autre tenant reçoit un 404. |
+| PATCH | /agents/{agent_id} | member. Champs : `name`, `description`, `provider`, `model`, `config`. Un `description`, `provider` ou `model` à null l'efface, alors que `name` et `config` ne peuvent pas être null. `status` et `source` ne se modifient pas par PATCH, et les champs inconnus reçoivent un 422. `config` remplace l'objet stocké en entier. Les valeurs sont comparées telles que jsonb les stocke : `true`, `1` et `1.0` comptent comme des changements, et un nombre que jsonb réécrit (`1e20`, `-0.0`) non. Seuls les champs dont la valeur change sont écrits et audités : un PATCH qui ne change rien n'écrit rien. Un nom déjà utilisé reçoit un 409 `agent_name_taken`. Renvoie 200 avec l'élément. |
+| POST | /agents/{agent_id}/activate, /deactivate | member. Idempotent : un agent déjà dans ce statut est renvoyé tel quel, sans ligne d'audit. Renvoie 200 avec l'élément. |
+
+Les clés d'API ne peuvent ni créer ni modifier un agent : chaque mutation ci-dessus répond 403 à une clé d'API, quels que soient ses scopes.
+
+`provider` est descriptif. Il est nettoyé des espaces, mis en minuscules et doit correspondre à `^[a-z0-9][a-z0-9._-]{0,63}$`. Il n'est pas vérifié par rapport aux `allowed_providers` du tenant, qui encadrent les appels LLM côté serveur de la Phase 3.
+
+`config` est un objet JSON de 16 KiB au plus (JSON UTF-8 compact) avec une profondeur d'imbrication de 8 au plus. Les clés font de 1 à 64 caractères imprimables, les chaînes ne doivent pas contenir de NUL, et NaN et Infinity sont refusés (422). Une clé ou une chaîne qui contient `://` ou commence par `www.` reçoit un 422 `config_url`. Quand le moteur de masquage, lancé avec la `redaction_config` du tenant, trouve quoi que ce soit dans une clé ou une valeur, la requête reçoit un 422 `config_secret`. Les chaînes qui contiennent du JSON (un objet, un tableau ou une chaîne littérale) sont décodées et vérifiées de la même façon, ce qui attrape une URL ou un secret échappé. Le JSON contenu dans une chaîne ne doit pas répéter une clé (422), parce qu'une clé répétée cacherait une valeur précédente aux vérifications. Les erreurs ne renvoient jamais la valeur rejetée.
+
+Les statistiques calculées (exécutions, taux de succès, dernière exécution, latence, coût) ne sont pas encore renvoyées. Elles arrivent avec l'étape des exécutions, parce que la table `executions` n'existe pas encore.
 
 ### Exécutions et traces
 | Méthode | Chemin | Accès | Notes |

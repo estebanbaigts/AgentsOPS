@@ -77,11 +77,19 @@ When Redis is down, the invitation creation and accept buckets answer 503 `rate_
 ### Agents
 | Method | Path | Access |
 | - | - | - |
-| POST | /agents | member |
-| GET | /agents | viewer / read. Filters: `status`, `provider`, `source`, `q` (name prefix). |
-| GET | /agents/{agent_id} | viewer / read. Includes computed stats: executions, success rate, last execution, avg latency, cost. |
-| PATCH | /agents/{agent_id} | member |
-| POST | /agents/{agent_id}/activate, /deactivate | member |
+| POST | /agents | member. Body: `name` (1 to 100 characters), optional `description` (at most 2000 characters, newlines and tabs allowed), `provider`, `model` (1 to 128 printable characters) and `config` (a JSON object, `{}` by default). Creates the agent with `source = ui` and `status = active` and returns 201 with the item. A name already used in the tenant gets 409 `agent_name_taken`. |
+| GET | /agents | viewer / read. Keyset pagination ordered by `created_at` then `id`, descending. Filters: `status`, `provider`, `source`, `q` (a literal, case sensitive name prefix, so `%` and `_` match only themselves). Each item has `id`, `name`, `description`, `source`, `provider`, `model`, `status`, `config`, `created_at` and `updated_at`. |
+| GET | /agents/{agent_id} | viewer / read. Returns the item. An unknown agent or another tenant's agent gets 404. |
+| PATCH | /agents/{agent_id} | member. Fields: `name`, `description`, `provider`, `model`, `config`. A null `description`, `provider` or `model` clears it, while `name` and `config` cannot be null. `status` and `source` cannot be patched, and unknown fields get 422. `config` replaces the stored object as a whole. Values are compared as jsonb stores them, so `true`, `1` and `1.0` count as changes, and a number that jsonb rewrites (`1e20`, `-0.0`) does not. Only the fields whose value changes are written and audited, so a PATCH that changes nothing writes nothing. A name already used gets 409 `agent_name_taken`. Returns 200 with the item. |
+| POST | /agents/{agent_id}/activate, /deactivate | member. Idempotent: an agent already in that status is returned as is, with no audit row. Returns 200 with the item. |
+
+API keys cannot create or change agents: every mutation above answers 403 to an API key, whatever its scopes.
+
+`provider` is descriptive. It is stripped, lowercased and must match `^[a-z0-9][a-z0-9._-]{0,63}$`. It is not checked against the tenant's `allowed_providers`, which govern the server side LLM calls of Phase 3.
+
+`config` is a JSON object of at most 16 KiB (compact UTF-8 JSON) with a nesting depth of at most 8. Keys are 1 to 64 printable characters, strings must not contain NUL, and NaN and Infinity are refused (422). A key or string that contains `://` or starts with `www.` gets 422 `config_url`. When the redaction engine, run with the tenant's `redaction_config`, finds anything in a key or a value, the request gets 422 `config_secret`. Strings that hold JSON (an object, an array or a string literal) are decoded and checked the same way, so an escaped URL or secret is caught. JSON inside a string must not repeat a key (422), because a repeated key would hide an earlier value from the checks. Errors never echo the rejected value.
+
+Computed statistics (executions, success rate, last execution, latency, cost) are not returned yet. They arrive with the executions step, because the `executions` table does not exist yet.
 
 ### Executions and traces
 | Method | Path | Access | Notes |

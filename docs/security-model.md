@@ -37,6 +37,7 @@ Les traces d'exécution peuvent contenir des prompts, des sorties de modèle, de
 - RBAC : `viewer` (lecture), `member` (+ agents, exécutions, workflows, évaluations), `admin` (+ clés, invitations, membres ≤ son propre rôle, règles d'alerte, paramètres de rétention et de masquage), `owner` (+ gestion des owners, transfert de propriété, fournisseurs autorisés, quotas, suppression du tenant). Des dépendances FastAPI l'appliquent. Le rôle actuel de la cible et le nouveau rôle doivent tous deux être ≤ au rôle de l'appelant : seuls les owners modifient ou retirent une ligne owner, ou donnent le rôle owner, et le dernier owner ne peut être ni rétrogradé ni retiré (409 `last_owner`).
 - Chaque changement de membership, transfert de propriété, modification des paramètres, suppression du tenant et création d'invitation verrouille la ligne du tenant (`SELECT ... FOR NO KEY UPDATE`) et relit le rôle de l'appelant sous ce verrou. Des rétrogradations concurrentes ne laissent donc jamais le tenant sans owner, et un appelant rétrogradé ou retiré pendant l'attente de la requête reçoit un 403.
 - `tests/test_route_permissions.py` liste toutes les routes. Il échoue si une route n'a aucune dépendance `Authorize` (hors d'une liste publique explicite : `healthz`, `readyz`, register, login, refresh, le document OpenAPI et la documentation), si une route en a deux, ou si le `(min_role, scope)` d'une route diffère d'une table figée : une baisse de droits accidentelle fait donc aussi échouer le test. Les routes WebSocket et les sous-applications montées échouent en mode fermé. Un test de matrice de rôles parcourt rôle de l'appelant × rôle cible × nouveau rôle pour `PATCH /tenant/members/{user_id}`, et rôle de l'appelant × rôle cible pour `DELETE`.
+- Les clés d'API ne peuvent ni créer ni modifier un agent, quels que soient leurs scopes (403).
 - L'isolation des tenants repose sur trois couches :
   1. Le tenant provient uniquement de l'identifiant d'authentification, jamais d'une entrée client.
   2. Les services filtrent toujours par `tenant_id`.
@@ -59,6 +60,14 @@ Le masquage s'exécute dans `security/redaction` avant la troncature, le chiffre
 4. Des limites de profondeur et de taille totale. Les chaînes qui se parsent en JSON sont masquées récursivement.
 
 Le masqueur renvoie des compteurs par classe, stockés dans `agentops.redactions` parmi les attributs du span : l'utilisateur voit que quelque chose a été retiré sans voir quoi. Le masquage couvre les entrées et sorties LLM, les arguments et résultats d'outils, l'entrée, la sortie et les métadonnées des exécutions, les messages d'exception et les stack traces, les attributs de span, les payloads de notification d'alerte et les enregistrements de logs.
+
+### Configuration des agents
+La `config` d'un agent est stockée en jsonb brut et affichée à tous les lecteurs du tenant, viewers et clés `read` compris. Elle est donc vérifiée à l'écriture et refusée plutôt que masquée :
+- C'est un objet JSON de 16 KiB au plus (JSON UTF-8 compact) avec une profondeur d'imbrication de 8 au plus. Les clés font de 1 à 64 caractères imprimables, les chaînes ne doivent pas contenir de NUL, et NaN et Infinity sont refusés.
+- Une clé ou une chaîne qui contient `://` ou commence par `www.` reçoit un 422 `config_url`.
+- Le moteur de masquage tourne avec les paramètres de masquage du tenant, sur les valeurs comme sur les clés d'objet, et tout ce qu'il trouve donne un 422 `config_secret`.
+- Les chaînes qui contiennent du JSON (un objet, un tableau ou une chaîne littérale) sont décodées et vérifiées elles aussi, ce qui attrape les URL et les secrets échappés. Le JSON contenu dans une chaîne ne doit pas répéter une clé (422), parce qu'une clé répétée cacherait une valeur précédente aux vérifications.
+- Les erreurs ne renvoient jamais la valeur rejetée.
 
 ### Chiffrement au repos
 - Hiérarchie de clés : la clé maîtresse (`AGENTOPS_MASTER_KEY`, 256 bits, avec un ID) enveloppe des clés de données par tenant (DEK) stockées dans `tenant_data_keys`, en AES-256-GCM avec l'AAD `(tenant_id, version, master_key_id)`.
@@ -87,15 +96,16 @@ Caddy termine TLS, avec des certificats automatiques en production et sa CA inte
 | Par principal : utilisateur / clé d'API | 600/min / 1200/min | ouvert |
 
 - Limites de taille : 1 MiB par corps de requête, 500 éléments par lot d'ingestion, une limite de profondeur JSON, et un plafond de 256 KiB par champ appliqué après masquage.
-- Les champs texte (noms, emails, clés de masquage, filtre `action` des journaux d'audit) refusent les caractères de contrôle C0 et C1, les séparateurs de ligne et de paragraphe et les surcharges bidi.
+- Les champs texte (noms, emails, clés de masquage, modèles des agents, filtre `action` des journaux d'audit) refusent les caractères de contrôle C0 et C1, les séparateurs de ligne et de paragraphe et les surcharges bidi. La description d'un agent suit la même règle, mais accepte les retours à la ligne et les tabulations.
 - Les ressources partagées sont protégées par `statement_timeout`, des limites de concurrence par tenant sur l'analytique, des plages analytiques bornées et des quotas du moteur d'exécution (runtime) : exécutions concurrentes, tokens par jour, coût par jour.
 - Les messages Celery ne transportent que des ID, et les payloads restent masqués et chiffrés dans Postgres. Le result backend est désactivé, le sérialiseur n'accepte que du JSON, et les arguments des tâches n'apparaissent pas dans les logs.
 - Le frontend s'appuie sur l'échappement de React, n'utilise jamais `dangerouslySetInnerHTML` pour le contenu des traces, pose une CSP stricte et affiche les payloads JSON en texte brut.
 
 ### Journalisation et audit
 - Les logs sont au format JSON de structlog. Tous les loggers stdlib (uvicorn, celery, httpx, sqlalchemy) passent par le `ProcessorFormatter` de structlog, avec l'ordre de processeurs `… → redaction → JSONRenderer`. Un log de middleware sans les valeurs de la query string remplace l'access log d'Uvicorn. Les engines SQLAlchemy utilisent `hide_parameters=True`. L'en-tête `Authorization`, les cookies et les corps de requête ne sont jamais journalisés.
-- Événements d'audit : inscription, connexion réussie ou échouée, réutilisation de jeton de rafraîchissement détectée, déconnexion et déconnexion globale, changement de mot de passe, changement de tenant, création, acceptation et révocation d'invitation, changements de membres et de rôles, transfert de propriété, création et révocation de clé d'API, modification des paramètres du tenant (rétention, masquage, fournisseurs, quotas), suppression d'exécution et de tenant, passages du job de rétention, génération des données de démo. En fonctionnement, la table d'audit est en insertion seule.
+- Événements d'audit : inscription, connexion réussie ou échouée, réutilisation de jeton de rafraîchissement détectée, déconnexion et déconnexion globale, changement de mot de passe, changement de tenant, création, acceptation et révocation d'invitation, changements de membres et de rôles, transfert de propriété, création et révocation de clé d'API, changements d'agents, modification des paramètres du tenant (rétention, masquage, fournisseurs, quotas), suppression d'exécution et de tenant, passages du job de rétention, génération des données de démo. En fonctionnement, la table d'audit est en insertion seule.
 - Les actions liées aux tenants sont `member.role_changed`, `member.removed`, `tenant.ownership_transferred`, `tenant.settings_updated` (avec les nouvelles valeurs, écrit seulement quand une valeur change), `tenant.deleted`, `invitation.created`, `invitation.accepted` et `invitation.revoked`. Les admins lisent les lignes de leur tenant via `GET /audit-logs`, et la RLS cache les lignes de tous les autres tenants.
+- Les actions liées aux agents sont `agent.created`, `agent.updated` (seulement le nom des champs modifiés, jamais le contenu de la config), `agent.activated` et `agent.deactivated`.
 - `auth.tenant.switched` n'enregistre pas l'id du tenant précédent, car les admins du tenant cible peuvent lire la ligne via `/audit-logs`.
 - Une connexion échouée est écrite sous `auth.login.failed` avec un tenant NULL et une raison : `unknown_email`, `wrong_password`, `inactive`, `not_a_member`, `no_active_tenant` ou `stale_password`. L'email n'est jamais stocké. Quand l'email existe, la cible est l'id de l'utilisateur.
 
@@ -154,4 +164,5 @@ Un constat critique bloque la phase.
 - Une invitation acceptée juste avant le retrait de son invitant garde son rôle, car l'acceptation a été validée en premier.
 - La suppression d'un tenant ne fait que marquer le tenant et révoquer ses sessions. La tâche de purge et le crypto-effacement arrivent avec le worker et `tenant_data_keys`.
 - La liste des fournisseurs (`mock`, `openai`, `anthropic`) est une constante du code jusqu'à ce que la Phase 3 déplace les fournisseurs dans la configuration.
+- La config des agents passe par le même moteur de masquage heuristique : un secret dans un format inconnu peut donc quand même être stocké dans `config` et affiché à tous les lecteurs du tenant. Le JSON contenu dans une chaîne de la config qui répète une clé est toujours refusé, même quand la répétition est sans danger.
 - CORS n'est pas encore configuré (phase frontend), et la défense CSRF de `/auth/refresh` en dépend.

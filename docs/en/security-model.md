@@ -37,6 +37,7 @@ Execution traces can contain prompts, model outputs, tool arguments, credentials
 - RBAC: `viewer` (read), `member` (+ agents, executions, workflows, evaluations), `admin` (+ keys, invitations, members ≤ own role, alert rules, retention and redaction settings), `owner` (+ owner management, ownership transfer, allowed providers, quotas, tenant deletion). FastAPI dependencies enforce it. The target's current role and the new role must both be ≤ the caller's role, so only owners change or remove an owner row or grant owner, and the last owner can be neither demoted nor removed (409 `last_owner`).
 - Every membership change, ownership transfer, settings change, tenant deletion and invitation creation locks the tenant row (`SELECT ... FOR NO KEY UPDATE`) and reads the caller's role again under that lock. Concurrent demotions therefore never leave the tenant without an owner, and a caller demoted or removed while the request waited gets 403.
 - `tests/test_route_permissions.py` lists every route. It fails if a route has no `Authorize` dependency (outside an explicit public list: `healthz`, `readyz`, register, login, refresh, the OpenAPI document and the docs), if a route has two, or if a route's `(min_role, scope)` differs from a pinned table, so an accidental downgrade fails too. WebSocket routes and mounted sub applications fail closed. A role matrix test runs caller role × target role × new role for `PATCH /tenant/members/{user_id}` and caller role × target role for `DELETE`.
+- API keys cannot create or change agents, whatever their scopes (403).
 - Tenant isolation has three layers:
   1. The tenant comes only from the credential, never from client input.
   2. Services always filter by `tenant_id`.
@@ -59,6 +60,14 @@ Redaction runs in `security/redaction` before truncation, encryption, persistenc
 4. Limits on depth and total size. Strings that parse as JSON are redacted recursively.
 
 The redactor returns counts per class, stored as `agentops.redactions` in the span attributes, so users can see that something was removed without seeing what it was. Redaction covers LLM inputs and outputs, tool arguments and results, execution input, output and metadata, exception messages and stack traces, span attributes, alert notification payloads, and log records.
+
+### Agent configuration
+An agent's `config` is stored as plain jsonb and shown to every reader of the tenant, viewers and `read` keys included, so it is checked on write and rejected instead of redacted:
+- It is a JSON object of at most 16 KiB (compact UTF-8 JSON) with a nesting depth of at most 8. Keys are 1 to 64 printable characters, strings must not contain NUL, and NaN and Infinity are refused.
+- A key or string that contains `://` or starts with `www.` gets 422 `config_url`.
+- The redaction engine runs with the tenant's redaction settings, on values and on object keys, and any finding gets 422 `config_secret`.
+- Strings that hold JSON (an object, an array or a string literal) are decoded and checked too, so escaped URLs and secrets are caught. JSON inside a string must not repeat a key (422), because a repeated key would hide an earlier value from the checks.
+- Errors never echo the rejected value.
 
 ### Encryption at rest
 - Key hierarchy: the master key (`AGENTOPS_MASTER_KEY`, 256-bit, with an ID) wraps per-tenant data keys (DEKs) in `tenant_data_keys`, using AES-256-GCM with AAD `(tenant_id, version, master_key_id)`.
@@ -87,15 +96,16 @@ Caddy terminates TLS, with automatic certificates in production and its internal
 | Per principal: user / API key | 600/min / 1200/min | open |
 
 - Size limits: 1 MiB per body, 500 items per ingestion batch, a JSON depth limit, and a 256 KiB field cap applied after redaction.
-- Text fields (names, emails, redaction keys, the audit log `action` filter) reject C0 and C1 control characters, line and paragraph separators and bidi overrides.
+- Text fields (names, emails, redaction keys, agent models, the audit log `action` filter) reject C0 and C1 control characters, line and paragraph separators and bidi overrides. An agent description follows the same rule but allows newlines and tabs.
 - Shared resources are protected by `statement_timeout`, per-tenant concurrency limits on analytics, bounded analytics ranges, and runtime quotas (concurrent runs, tokens per day, cost per day).
 - Celery messages carry only IDs, while payloads stay redacted and encrypted in Postgres. The result backend is disabled, the serialiser accepts JSON only, and task arguments are hidden from logs.
 - The frontend relies on React escaping, never uses `dangerouslySetInnerHTML` for trace content, sets a strict CSP, and renders JSON payloads as text.
 
 ### Logging and audit
 - Logs are structlog JSON. All stdlib loggers (uvicorn, celery, httpx, sqlalchemy) are routed through structlog's `ProcessorFormatter`, with the processor order `… → redaction → JSONRenderer`. A middleware log without query values replaces Uvicorn's access log. SQLAlchemy engines use `hide_parameters=True`. The `Authorization` header, cookies and request bodies are never logged.
-- Audit events: register, login success and failure, refresh reuse detected, logout and logout-all, password change, tenant switch, invitation create, accept and revoke, member and role changes, ownership transfer, API key create and revoke, tenant settings changes (retention, redaction, providers, quotas), execution and tenant deletion, retention runs, demo seeding. At runtime the audit table is insert-only.
+- Audit events: register, login success and failure, refresh reuse detected, logout and logout-all, password change, tenant switch, invitation create, accept and revoke, member and role changes, ownership transfer, API key create and revoke, agent changes, tenant settings changes (retention, redaction, providers, quotas), execution and tenant deletion, retention runs, demo seeding. At runtime the audit table is insert-only.
 - The tenancy actions are `member.role_changed`, `member.removed`, `tenant.ownership_transferred`, `tenant.settings_updated` (with the new values, written only when a value changes), `tenant.deleted`, `invitation.created`, `invitation.accepted` and `invitation.revoked`. Admins read their tenant's rows through `GET /audit-logs`, and RLS hides every other tenant's rows.
+- The agent actions are `agent.created`, `agent.updated` (the names of the changed fields only, never the config content), `agent.activated` and `agent.deactivated`.
 - `auth.tenant.switched` does not record the previous tenant id, because the target tenant's admins can read the row through `/audit-logs`.
 - A failed login is written as `auth.login.failed` with a NULL tenant and a reason: `unknown_email`, `wrong_password`, `inactive`, `not_a_member`, `no_active_tenant` or `stale_password`. The email is never stored. When the email exists, the target is the user id.
 
@@ -154,4 +164,5 @@ A critical finding blocks the phase.
 - An invitation accepted just before its inviter is removed keeps its role, because the accept committed first.
 - Tenant deletion only marks the tenant and revokes its sessions. The purge job and crypto-shredding arrive with the worker and `tenant_data_keys`.
 - The provider list (`mock`, `openai`, `anthropic`) is a code constant until Phase 3 moves providers to configuration.
+- Agent config is checked by the same heuristic redaction engine, so a secret in an unknown format can still be stored in `config` and shown to every reader of the tenant. JSON inside a config string that repeats a key is always rejected, even when the repeat is harmless.
 - CORS is not configured yet (frontend phase), and the CSRF defence of `/auth/refresh` relies on it.

@@ -74,3 +74,21 @@ Each unit of work adds one entry. Commit hashes are filled in once the commit ex
 - Tests executed: 616 tests, all green, 93% branch coverage, ruff, ruff format check and strict mypy clean.
 - Commits: 0dc9da3, 5d002f8.
 - Known limitations: a cache lookup in flight longer than the 5 s marker can still write old state back; logout-all and password change mark only the cache keys that exist when they run; an invitation accepted just before its inviter is removed keeps its role; tenant deletion only marks the tenant until the worker and `tenant_data_keys` arrive; the provider list is a code constant until Phase 3.
+
+## 2026-12-06, phase 2 (part 4): agents
+
+- Task: roadmap step 8, the agents module: the `agents` table and the `/agents` endpoints (create, list, read, update, activate, deactivate).
+- Decisions:
+  - Migration 0004 adds `agents` with CHECK constraints that mirror the API limits (name 1 to 100 characters, description up to 2000, provider up to 64, model up to 128) and `jsonb_typeof(config) = 'object'`, an index on `(tenant_id, created_at DESC, id DESC)`, an index on `(tenant_id, name text_pattern_ops)` for the name prefix filter, and forced RLS. The app role reads, inserts and updates `name`, `description`, `provider`, `model`, `status`, `config` and `updated_at`, and cannot delete. The auth role gets no grant.
+  - An agent created from the API gets `source = ui` and `status = active`. Status changes only through activate and deactivate, which are idempotent, and neither `status` nor `source` can be patched. API keys cannot create or change agents (403).
+  - `provider` is descriptive: it is stripped, lowercased and must match `^[a-z0-9][a-z0-9._-]{0,63}$`. It is not checked against `allowed_providers`, which govern the server side LLM calls of Phase 3.
+  - `q` is a literal, case sensitive name prefix.
+  - `config` is rejected instead of redacted, because viewers and `read` keys see it as stored. It is limited to 16 KiB and a depth of 8. A URL gets 422 `config_url`, and anything the redaction engine finds with the tenant's settings gets 422 `config_secret`. Object keys go through the secret detectors as well, strings that hold JSON are decoded and checked, and JSON inside a string that repeats a key gets 422. Errors never echo the rejected value.
+  - PATCH compares values as jsonb stores them and writes and audits only the fields that change. `agent.updated` records the names of the changed fields, never the config content.
+  - Computed statistics (executions, success rate, last execution, latency, cost) wait for the executions step, because the `executions` table does not exist yet.
+  - The route permission table and the gate 4 isolation tests now cover agents: B's agent ids give 404 to A's token and read key, mutations with a read key give 403, lists show only A's agents, and the schema guard checks `agents`.
+  - The docs are updated (API contract, schema, security model).
+- Adversarial review: three reviewers, one lens each (authorization and isolation, config and text validation, contract and correctness). 6 findings, 4 distinct problems, none critical. Major: an API key used as an object key in `config` was stored and shown to readers (keys now go through the secret detectors); a NUL in a config string gave 500 instead of 422. Minor: changing `true` to `1` in `config` was treated as no change; an escaped URL inside a JSON string got past the URL check. The authorization and isolation probes found no defect. A final reviewer disabled each fix, watched its test fail, and found four more issues, all fixed: a repeated key in embedded JSON hid a URL (major) or a secret (major) from the checks, a number that jsonb rewrites in `config` counted as a change, and a JSON string literal could hide an escaped URL.
+- Tests executed: 725 tests, all green, 93% branch coverage, ruff, ruff format check and strict mypy clean.
+- Commits: 115920b, 25f05be.
+- Known limitations: the redaction engine is heuristic, so a secret in an unknown format can still be stored in `config`; embedded JSON with a repeated key is always rejected, even when the repeat is harmless; agents return no computed statistics until the executions step.
