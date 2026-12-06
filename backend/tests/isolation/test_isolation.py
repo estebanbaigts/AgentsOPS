@@ -37,6 +37,15 @@ async def _id_routes(client: AsyncClient, headers: dict[str, str], b: World) -> 
     ]
 
 
+async def _agent_routes(client: AsyncClient, headers: dict[str, str], b: World) -> list[Response]:
+    path = f"{API}/agents/{b.agent_id}"
+    return [
+        await client.patch(path, headers=headers, json={"name": "taken over"}),
+        await client.post(f"{path}/activate", headers=headers),
+        await client.post(f"{path}/deactivate", headers=headers),
+    ]
+
+
 async def _b_state(admin: AsyncConnection, b: World) -> Any:
     row = (
         await admin.execute(
@@ -44,9 +53,16 @@ async def _b_state(admin: AsyncConnection, b: World) -> Any:
                 "SELECT"
                 " (SELECT role FROM memberships WHERE tenant_id = :t AND user_id = :m) AS role,"
                 " (SELECT revoked_at FROM invitations WHERE id = :i) AS invitation_revoked,"
-                " (SELECT revoked_at FROM api_keys WHERE id = :k) AS key_revoked"
+                " (SELECT revoked_at FROM api_keys WHERE id = :k) AS key_revoked,"
+                " (SELECT name || ':' || status FROM agents WHERE id = :a) AS agent"
             ),
-            {"t": b.tenant_id, "m": b.member.user_id, "i": b.pending_invitation_id, "k": b.key_id},
+            {
+                "t": b.tenant_id,
+                "m": b.member.user_id,
+                "i": b.pending_invitation_id,
+                "k": b.key_id,
+                "a": b.agent_id,
+            },
         )
     ).one()
     await admin.rollback()
@@ -61,8 +77,17 @@ async def test_ids_of_another_tenant_are_404(
     # API keys are refused by these routes before any lookup, so nothing leaks either.
     for response in await _id_routes(client, tenant_a.key_headers, tenant_b):
         assert response.status_code == 403, response.request.url
+    agent = f"{API}/agents/{tenant_b.agent_id}"
+    for headers in (tenant_a.owner.headers, tenant_a.key_headers):
+        assert (await client.get(agent, headers=headers)).status_code == 404
+    for response in await _agent_routes(client, tenant_a.owner.headers, tenant_b):
+        assert response.status_code == 404, response.request.url
+    # The read key may not change agents at all, so it gets 403 before any lookup.
+    for response in await _agent_routes(client, tenant_a.key_headers, tenant_b):
+        assert response.status_code == 403, response.request.url
     state = await _b_state(admin, tenant_b)
     assert (state.role, state.invitation_revoked, state.key_revoked) == ("member", None, None)
+    assert state.agent == "shared:active"
 
 
 async def test_lists_hold_only_the_callers_rows(
@@ -78,6 +103,10 @@ async def test_lists_hold_only_the_callers_rows(
         a.pending_invitation_id,
     }
     assert await _ids(client, "api-keys", headers, "id") == {a.key_id}
+    for caller in (headers, a.key_headers):
+        assert await _ids(client, "agents", caller, "id") == {a.agent_id}
+        named = await client.get(f"{API}/agents", headers=caller, params={"q": "shared"})
+        assert [item["id"] for item in named.json()["data"]] == [a.agent_id]
 
     rows = (
         await admin.execute(text("SELECT id::text, tenant_id::text AS tenant FROM audit_logs"))
@@ -141,7 +170,14 @@ async def test_every_tenant_table_forces_rls_with_an_app_policy(admin: AsyncConn
     ).all()
     await admin.rollback()
     tables = {row.relname: row for row in rows}
-    assert {"tenants", "memberships", "api_keys", "invitations", "audit_logs"} <= tables.keys()
+    assert {
+        "tenants",
+        "memberships",
+        "api_keys",
+        "invitations",
+        "audit_logs",
+        "agents",
+    } <= tables.keys()
     for name, row in tables.items():
         assert row.relrowsecurity, name
         assert row.relforcerowsecurity, name

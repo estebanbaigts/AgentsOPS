@@ -1,4 +1,4 @@
-"""Two tenants built through the API, each with members, invitations, an API key and audit rows."""
+"""Two tenants built through the API: members, invitations, an API key, an agent, audit rows."""
 
 from dataclasses import dataclass
 
@@ -22,6 +22,7 @@ class World:
     pending_token: str
     key_id: str
     key_headers: dict[str, str]
+    agent_id: str
 
 
 @pytest.fixture(autouse=True)
@@ -51,6 +52,9 @@ async def _populate(client: AsyncClient, label: str) -> World:
         "/api/v1/api-keys", headers=owner.headers, json={"name": label, "scopes": ["read"]}
     )
     assert key.status_code == 201, key.text
+    # The same agent name in both tenants: names are unique per tenant only.
+    agent = await client.post("/api/v1/agents", headers=owner.headers, json={"name": "shared"})
+    assert agent.status_code == 201, agent.text
     return World(
         tenant_id=owner.tenant_id,
         name=f"Tenant {label}",
@@ -61,6 +65,7 @@ async def _populate(client: AsyncClient, label: str) -> World:
         pending_token=pending["token"],
         key_id=key.json()["data"]["id"],
         key_headers=bearer(key.json()["data"]["key"]),
+        agent_id=agent.json()["data"]["id"],
     )
 
 

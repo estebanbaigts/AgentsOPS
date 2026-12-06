@@ -40,6 +40,10 @@ class AuditAction(StrEnum):
     INVITATION_CREATED = "invitation.created"
     INVITATION_ACCEPTED = "invitation.accepted"
     INVITATION_REVOKED = "invitation.revoked"
+    AGENT_CREATED = "agent.created"
+    AGENT_UPDATED = "agent.updated"
+    AGENT_ACTIVATED = "agent.activated"
+    AGENT_DEACTIVATED = "agent.deactivated"
 
 
 def inet_or_none(ip: str | None) -> str | None:
