@@ -172,7 +172,7 @@ spans                                            # tenant-owned, forced RLS (mig
   attributes jsonb NOT NULL DEFAULT '{}' CHECK (jsonb_typeof(attributes) = 'object')   # redacted OTel-style attributes + server markers
   provider text, model text                      # llm_call only
   input_tokens integer, output_tokens integer
-  cost_usd numeric(14,6), price_id uuid          # FK → model_prices comes with the price table (Phase 3)
+  cost_usd numeric(14,6), price_id uuid          # price_id FK → model_prices ON DELETE RESTRICT (migration 0006)
   cost_source text CHECK (cost_source IN ('computed','client_reported','unknown_model'))
   error_type text, error_message_enc bytea, stack_trace_enc bytea
   created_at timestamptz NOT NULL DEFAULT now()
@@ -184,15 +184,33 @@ spans                                            # tenant-owned, forced RLS (mig
   #   span_id and created_at)
   # agentops_auth: no grant
 
-model_prices                                     # global reference data; agentops_app: SELECT only
+model_prices                                     # global reference data, no tenant_id and no RLS (migration 0006)
   id uuid PK
-  provider text NOT NULL, model text NOT NULL    # model may be a prefix (longest match wins)
-  input_usd_per_mtok numeric(12,6) NOT NULL
-  output_usd_per_mtok numeric(12,6) NOT NULL
+  provider text NOT NULL                         # CHECK provider ~ '^[a-z0-9][a-z0-9._-]{0,63}$'
+  model text NOT NULL                            # CHECK 1 to 128 characters
+  input_usd_per_mtok numeric(12,6) NOT NULL      # USD per million tokens
+  output_usd_per_mtok numeric(12,6) NOT NULL     # CHECK both prices >= 0
   effective_from date NOT NULL
-  source_note text NOT NULL
+  source_note text NOT NULL                      # CHECK 1 to 500 characters: where the price was read, and when
   UNIQUE (provider, model, effective_from)
+  # spans.price_id → model_prices ON DELETE RESTRICT, so a price that a span uses cannot be deleted
+  # agentops_app: SELECT only
+  # agentops_auth: no grant
 ```
+
+### Model prices
+
+Migration 0006 creates `model_prices` and loads 29 rows from the seed file `agentops_server/db/seed/model_prices_2026_12.json`, which ships inside the server package and is read with `importlib.resources`:
+
+| Provider | Rows | `effective_from` | Source |
+| - | - | - | - |
+| `anthropic` | 15 | 2026-11-03 | the Anthropic pricing table cached on 2026-11-03 |
+| `openai` | 12 | 2026-12-08 | the OpenAI pricing page, read on 2026-12-08 |
+| `mock` | 2 | 2026-12-08 | synthetic: `mock-small` at 0.50 / 1.50, `mock-large` at 3.00 / 15.00 USD per million tokens |
+
+A shipped seed file never changes. A price change comes as a new dated seed file and a new migration that inserts rows with a later `effective_from`, so spans priced earlier keep their `price_id` and their cost. No runtime role can write the table, so no API call can change a price.
+
+The downgrade of 0006 sets every `spans.price_id` to NULL before it drops the foreign key and the table. A later upgrade seeds the rows again with new ids, and old links would make the foreign key fail.
 
 ### Span merge rules
 
@@ -206,7 +224,7 @@ Spans are written with `INSERT ... ON CONFLICT (tenant_id, execution_id, span_id
 | `started_at` | `LEAST(spans.started_at, EXCLUDED.started_at)`. An end-only insert uses the end time and sets `attributes."agentops.start_missing" = true`, and the first later event that carries a start time removes the marker. |
 | `status` | the first value other than `unset` wins |
 | `attempt` | the column defaults to 1, so 1 stands for an attempt not yet known: the first value other than 1 wins |
-| `cost_usd` | first non-null value wins. `cost_source` comes from the event that brought the first cost, otherwise the first non-null value wins. |
+| `cost_usd`, `cost_source`, `price_id` | the first non-null cost wins. `cost_source` and `price_id` come from the event that brought that cost. Before any cost arrives, `cost_source` keeps its first non-null value. |
 | `duration_ms` | recomputed from the merged times, clamped between 0 and 2^31-1 |
 | `attributes` | `EXCLUDED.attributes || spans.attributes`, so existing keys win. When the merged text would pass 256 KiB, the stored attributes stay as they are and get `"agentops.truncated": true`. |
 
@@ -218,7 +236,25 @@ For `llm_call` spans only, `provider` comes from `gen_ai.system` (stripped, lowe
 
 ### Cost semantics
 
-`cost_source` is set on `llm_call` spans by `end`, `point` and `complete` events: `client_reported` when `usage.cost_usd` is present, `unknown_model` otherwise. `computed` is not produced yet: it needs the `model_prices` table and the cost lookup of Phase 3. Other kinds store the reported cost with no `cost_source`.
+`cost_source` is set on `llm_call` spans by `end`, `point` and `complete` events. Other kinds store the reported cost with no `cost_source` and are never priced.
+
+When an `llm_call` span has no cost stored yet, the server looks up a price:
+
+| Result | `cost_usd` | `cost_source` | `price_id` |
+| - | - | - | - |
+| A price applies | computed from the price; a client `usage.cost_usd` is ignored | `computed` | the price row |
+| No price applies, the client sent `usage.cost_usd` | the client cost | `client_reported` | NULL |
+| No price applies, no client cost | NULL | `unknown_model` | NULL |
+
+Once a span has a cost, later events never change it (see the merge rules). The lookup prices the span as the upsert will merge it: the stored `provider`, `model`, `input_tokens` and `output_tokens` win over the event's own values. A `start` event that brings the attributes followed by an `end` event that brings only usage is therefore priced, and the price always belongs to the stored model.
+
+Lookup rules:
+
+- The lookup needs a provider, a model and at least one token count. A missing count counts as 0.
+- The price date is the UTC date of the span's `ended_at`, else of its `started_at`, else of the server time. Only rows with `effective_from` on or before that day apply, and the latest of them is used. A span dated before a model's first `effective_from` is not priced.
+- An exact `(provider, model)` match wins, even over a newer prefix row. Otherwise a row whose `model` is a prefix of the span's model applies only when the rest of the name matches `[-@]([0-9]{8}|[0-9]{4}-[0-9]{2}-[0-9]{2}|latest)` in full. `gpt-4o-2024-08-06`, `gpt-4o-20240806` and `gpt-4o-latest` price as `gpt-4o`. `gpt-4o-mini` and `gpt-4o-2024-08-06-mini` do not, and get no price. The pattern uses `[0-9]`, so Unicode digits never count as a date.
+- The cost is `(input_tokens * input_usd_per_mtok + output_tokens * output_usd_per_mtok) / 1000000`, rounded half to even to 6 decimals and capped at 99999999.999999, the cap of the column and of the totals.
+- Each request loads the whole price table in one query, at its first span to price. A batch of 500 spans issues at most one price query, plus one each time the request reruns after a deadlock.
 
 Execution totals are recomputed from the execution's spans, in the same transaction as each span batch and each completion, and never incremented:
 
