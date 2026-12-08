@@ -1,5 +1,7 @@
 """Application settings, read from AGENTOPS_* environment variables."""
 
+import base64
+import binascii
 from enum import StrEnum
 from functools import lru_cache
 from typing import Final
@@ -8,6 +10,7 @@ from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 MIN_SECRET_BYTES: Final = 32
+MASTER_KEY_BYTES: Final = 32
 
 
 class Environment(StrEnum):
@@ -32,6 +35,9 @@ class Settings(BaseSettings):
     jwt_secret: SecretStr
     # JSON in the environment, e.g. {"1": "..."}; the highest version signs new keys.
     api_key_peppers: dict[int, SecretStr]
+    # Base64 (standard or url safe) of exactly 32 bytes; wraps the tenant data keys.
+    master_key: SecretStr
+    master_key_id: str = Field(min_length=1, max_length=64)
 
     @field_validator("jwt_secret")
     @classmethod
@@ -53,11 +59,38 @@ class Settings(BaseSettings):
                 raise ValueError("each pepper must be at least 32 bytes")
         return value
 
+    @field_validator("master_key")
+    @classmethod
+    def _check_master_key(cls, value: SecretStr) -> SecretStr:
+        _decode_master_key(value.get_secret_value())
+        return value
+
+    @field_validator("master_key_id")
+    @classmethod
+    def _check_master_key_id(cls, value: str) -> str:
+        if not value.isprintable():
+            raise ValueError("must be printable")
+        return value
+
+    def master_key_bytes(self) -> bytes:
+        return _decode_master_key(self.master_key.get_secret_value())
+
     def api_key_pepper_bytes(self) -> dict[int, bytes]:
         return {
             version: pepper.get_secret_value().encode()
             for version, pepper in self.api_key_peppers.items()
         }
+
+
+def _decode_master_key(value: str) -> bytes:
+    normalized = value.replace("-", "+").replace("_", "/")
+    try:
+        raw = base64.b64decode(normalized + "=" * (-len(normalized) % 4), validate=True)
+    except binascii.Error:
+        raise ValueError("must be base64") from None
+    if len(raw) != MASTER_KEY_BYTES:
+        raise ValueError("must decode to exactly 32 bytes")
+    return raw
 
 
 @lru_cache

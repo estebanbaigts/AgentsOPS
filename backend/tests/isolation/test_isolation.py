@@ -177,6 +177,9 @@ async def test_every_tenant_table_forces_rls_with_an_app_policy(admin: AsyncConn
         "invitations",
         "audit_logs",
         "agents",
+        "tenant_data_keys",
+        "executions",
+        "spans",
     } <= tables.keys()
     for name, row in tables.items():
         assert row.relrowsecurity, name

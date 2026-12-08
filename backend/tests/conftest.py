@@ -5,6 +5,7 @@ AGENTOPS_TEST_DB_NAME and AGENTOPS_TEST_REDIS_DB let several runs work in parall
 """
 
 import asyncio
+import base64
 import os
 import secrets
 from collections.abc import AsyncIterator
@@ -35,6 +36,8 @@ DOWN_REDIS_URL = SecretStr("redis://127.0.0.1:1/0")
 TEST_SECRETS: dict[str, Any] = {
     "jwt_secret": SecretStr(secrets.token_urlsafe(32)),
     "api_key_peppers": {1: SecretStr(secrets.token_urlsafe(32))},
+    "master_key": SecretStr(base64.urlsafe_b64encode(secrets.token_bytes(32)).decode()),
+    "master_key_id": "test-master",
 }
 
 
