@@ -8,7 +8,7 @@ from httpx import AsyncClient, Response
 from sqlalchemy.ext.asyncio import AsyncConnection
 
 from agentops_server.modules.agents.service import MAX_CONFIG_BYTES
-from tests.agents.conftest import AGENTS, agent_audit, create_agent
+from tests.agents.conftest import AGENTS, agent_audit, create_agent, with_stats
 from tests.tenants.conftest import TENANT, Member
 
 FAKE_OPENAI_KEY = "sk-FAKEfakeFAKEfake0123456789"
@@ -157,7 +157,7 @@ async def test_patch_validates_config_before_writing(
             path, headers=owner.headers, json={"name": "renamed", "config": config}
         )
         _assert_rejected(response, code, "hunter2", "example.com")
-    assert (await client.get(path, headers=owner.headers)).json()["data"] == agent
+    assert (await client.get(path, headers=owner.headers)).json()["data"] == with_stats(agent)
     assert [action for action, _, _ in await agent_audit(admin)] == ["agent.created"]
 
     response = await client.patch(path, headers=owner.headers, json={"config": {"top_p": 0.9}})
@@ -231,7 +231,7 @@ async def test_nul_in_config_strings_is_rejected(client: AsyncClient, owner: Mem
         path, headers=owner.headers, json={"config": {"deep": [["\u0000"]]}}
     )
     _assert_rejected(response, "validation")
-    assert (await client.get(path, headers=owner.headers)).json()["data"] == agent
+    assert (await client.get(path, headers=owner.headers)).json()["data"] == with_stats(agent)
 
 
 @pytest.mark.parametrize(

@@ -87,9 +87,15 @@ def problem(
     return JSONResponse(body, status_code=status, media_type=PROBLEM_CONTENT_TYPE, headers=headers)
 
 
+def safe_loc(error: Any) -> list[Any]:
+    """An unknown key ends its own error's location, and the client chose that key."""
+    loc = list(error.get("loc", ()))
+    return loc[:-1] if error.get("type") == "extra_forbidden" else loc
+
+
 def _safe_validation_errors(exc: RequestValidationError) -> list[dict[str, Any]]:
     # Keep only location and message: pydantic's input, ctx and url can contain secrets.
-    return [{"loc": list(err.get("loc", ())), "msg": err.get("msg", "")} for err in exc.errors()]
+    return [{"loc": safe_loc(err), "msg": err.get("msg", "")} for err in exc.errors()]
 
 
 def app_error_response(request: Request, exc: AppError) -> JSONResponse:

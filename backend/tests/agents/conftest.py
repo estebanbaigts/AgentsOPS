@@ -11,6 +11,18 @@ from tests.conftest import bearer
 from tests.tenants.conftest import Member, add_member, owner  # noqa: F401
 
 AGENTS = "/api/v1/agents"
+NO_STATS = {
+    "executions": 0,
+    "success_rate": None,
+    "last_execution_at": None,
+    "p50_duration_ms": None,
+    "total_cost_usd": "0",
+}
+
+
+def with_stats(agent: dict[str, Any], stats: dict[str, Any] = NO_STATS) -> dict[str, Any]:
+    """GET /agents/{id} returns the item plus its computed statistics."""
+    return {**agent, "stats": stats}
 
 
 @pytest.fixture(autouse=True)

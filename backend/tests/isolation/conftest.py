@@ -1,5 +1,6 @@
 """Two tenants built through the API: members, invitations, an API key, an agent, audit rows."""
 
+import os
 from dataclasses import dataclass
 
 import pytest
@@ -23,6 +24,8 @@ class World:
     key_id: str
     key_headers: dict[str, str]
     agent_id: str
+    execution_id: str
+    trace_id: str
 
 
 @pytest.fixture(autouse=True)
@@ -55,6 +58,28 @@ async def _populate(client: AsyncClient, label: str) -> World:
     # The same agent name in both tenants: names are unique per tenant only.
     agent = await client.post("/api/v1/agents", headers=owner.headers, json={"name": "shared"})
     assert agent.status_code == 201, agent.text
+    execution = await client.post(
+        "/api/v1/executions",
+        headers=owner.headers,
+        json={"agent_id": agent.json()["data"]["id"], "trace_id": os.urandom(16).hex()},
+    )
+    assert execution.status_code == 201, execution.text
+    events = await client.post(
+        f"/api/v1/executions/{execution.json()['data']['id']}/events",
+        headers=owner.headers,
+        json={
+            "items": [
+                {
+                    "span_id": "a1b2c3d4e5f60718",
+                    "kind": "custom",
+                    "name": "s",
+                    "phase": "point",
+                    "start_time": "2026-12-03T10:15:00Z",
+                }
+            ]
+        },
+    )
+    assert events.json() == {"accepted": 1, "rejected": []}
     return World(
         tenant_id=owner.tenant_id,
         name=f"Tenant {label}",
@@ -66,6 +91,8 @@ async def _populate(client: AsyncClient, label: str) -> World:
         key_id=key.json()["data"]["id"],
         key_headers=bearer(key.json()["data"]["key"]),
         agent_id=agent.json()["data"]["id"],
+        execution_id=execution.json()["data"]["id"],
+        trace_id=execution.json()["data"]["trace_id"],
     )
 
 

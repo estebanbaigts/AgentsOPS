@@ -9,7 +9,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection
 
 from agentops_server.core.ids import uuid7
-from tests.agents.conftest import AGENTS, agent_audit, api_key, create_agent
+from tests.agents.conftest import AGENTS, agent_audit, api_key, create_agent, with_stats
 from tests.conftest import FakeClock
 from tests.tenants.conftest import AddMember, Member
 
@@ -58,7 +58,7 @@ async def test_create_and_get(
 
     response = await client.get(f"{AGENTS}/{created['id']}", headers=owner.headers)
     assert response.status_code == 200
-    assert response.json()["data"] == created
+    assert response.json()["data"] == with_stats(created)
     assert await agent_audit(admin) == [("agent.created", created["id"], {"name": "Support bot"})]
 
 
@@ -178,7 +178,7 @@ async def test_roles_and_api_keys(
         assert response.status_code == 403
     assert (await client.get(AGENTS)).status_code == 401
     assert await _names(client, owner) == ["by member"]
-    assert (await client.get(path, headers=owner.headers)).json()["data"] == agent
+    assert (await client.get(path, headers=owner.headers)).json()["data"] == with_stats(agent)
 
 
 async def test_missing_agent_is_404(client: AsyncClient, owner: Member) -> None:
@@ -351,7 +351,8 @@ async def test_patch_semantics(
         response = await client.patch(path, headers=owner.headers, json=no_op)
         assert response.status_code == 200
         assert response.json()["data"]["updated_at"] == updated_at
-    assert (await client.get(path, headers=owner.headers)).json()["data"] == response.json()["data"]
+    current = (await client.get(path, headers=owner.headers)).json()["data"]
+    assert current == with_stats(response.json()["data"])
 
     audit = await agent_audit(admin)
     assert [(action, details) for action, _, details in audit[1:]] == [
@@ -381,7 +382,7 @@ async def test_patch_rejects_invalid_bodies(
     agent = await create_agent(client, owner)
     path = f"{AGENTS}/{agent['id']}"
     assert (await client.patch(path, headers=owner.headers, json=body)).status_code == 422
-    assert (await client.get(path, headers=owner.headers)).json()["data"] == agent
+    assert (await client.get(path, headers=owner.headers)).json()["data"] == with_stats(agent)
     assert len(await agent_audit(admin)) == 1
 
 

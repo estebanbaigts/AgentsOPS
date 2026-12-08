@@ -1,14 +1,11 @@
-"""Agents of the caller's tenant, through the RLS bound app role.
-
-Computed statistics (executions, success rate, latency, cost) arrive with the executions table.
-"""
+"""Agents of the caller's tenant, through the RLS bound app role."""
 
 import json
 import re
 from typing import Any, Final
 from uuid import UUID
 
-from sqlalchemy import cast, insert, select, tuple_, update
+from sqlalchemy import cast, func, insert, select, tuple_, update
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -17,7 +14,7 @@ from agentops_server.core.errors import ConflictError, NotFoundError, Validation
 from agentops_server.core.ids import uuid7
 from agentops_server.core.pagination import decode_cursor, split_page
 from agentops_server.core.text import PRINTABLE
-from agentops_server.db.tables import agents, tenants
+from agentops_server.db.tables import agents, executions, tenants
 from agentops_server.modules.context import RequestContext
 from agentops_server.security.audit import AuditAction
 from agentops_server.security.principal import Principal
@@ -26,6 +23,7 @@ from agentops_server.security.redaction import RedactionConfig, redact
 MAX_CONFIG_BYTES: Final = 16 * 1024
 MAX_CONFIG_DEPTH: Final = 8
 MAX_CONFIG_KEY_CHARS: Final = 64
+MAX_AGENTS_PER_TENANT: Final = 1000
 _PRINTABLE = re.compile(PRINTABLE)
 
 _COLUMNS = (
@@ -48,6 +46,25 @@ _STATUS_ACTIONS: Final = {
 
 class AgentNameTakenError(ConflictError):
     code, title = "agent_name_taken", "An agent with this name already exists"
+
+
+class AgentLimitError(ConflictError):
+    code, title = "agent_limit", f"A tenant may hold at most {MAX_AGENTS_PER_TENANT} agents"
+
+
+async def lock_agent_creation(session: AsyncSession, tenant_id: UUID) -> None:
+    """Held until commit, so concurrent creates count each other's committed rows."""
+    key = func.hashtextextended(f"agents:{tenant_id}", 0)
+    await session.execute(select(func.pg_advisory_xact_lock(key)))
+
+
+async def check_agent_limit(session: AsyncSession, tenant_id: UUID) -> None:
+    """Runs after the insert, so a name that already exists is never refused."""
+    count = await session.scalar(
+        select(func.count()).select_from(agents).where(agents.c.tenant_id == tenant_id)
+    )
+    if count is not None and count > MAX_AGENTS_PER_TENANT:
+        raise AgentLimitError()
 
 
 class ConfigUrlError(ValidationFailedError):
@@ -110,6 +127,19 @@ def _check_shape(value: object, depth: int, texts: list[str]) -> None:
         _check_shape(child, depth + 1, texts)
 
 
+async def tenant_redaction(session: AsyncSession, tenant_id: UUID) -> RedactionConfig:
+    settings: dict[str, Any] = (
+        await session.scalar(select(tenants.c.redaction_config).where(tenants.c.id == tenant_id))
+        or {}
+    )
+    return RedactionConfig(
+        extra_denied_keys=frozenset(settings.get("denied_keys", ())),
+        allowed_keys=frozenset(settings.get("allowed_keys", ())),
+        redact_emails=settings.get("redact_emails", False),
+        redact_phones=settings.get("redact_phones", False),
+    )
+
+
 async def _check_config(session: AsyncSession, tenant_id: UUID, config: dict[str, Any]) -> None:
     """Rejects configs that are too large or deep, or that hold URLs or secrets."""
     texts: list[str] = []
@@ -122,16 +152,7 @@ async def _check_config(session: AsyncSession, tenant_id: UUID, config: dict[str
         raise ValidationFailedError("config must be valid JSON") from None
     if size > MAX_CONFIG_BYTES:
         raise ValidationFailedError(f"config must be at most {MAX_CONFIG_BYTES} bytes")
-    settings: dict[str, Any] = (
-        await session.scalar(select(tenants.c.redaction_config).where(tenants.c.id == tenant_id))
-        or {}
-    )
-    redaction = RedactionConfig(
-        extra_denied_keys=frozenset(settings.get("denied_keys", ())),
-        allowed_keys=frozenset(settings.get("allowed_keys", ())),
-        redact_emails=settings.get("redact_emails", False),
-        redact_phones=settings.get("redact_phones", False),
-    )
+    redaction = await tenant_redaction(session, tenant_id)
     if redact(config, redaction).counts or redact(texts, redaction).counts:
         raise ConfigSecretError()
 
@@ -150,10 +171,12 @@ async def create(
     }
     async with ctx.db.tenant_session(principal.tenant_id) as session:
         await _check_config(session, principal.tenant_id, fields["config"])
+        await lock_agent_creation(session, principal.tenant_id)
         try:
             await session.execute(insert(agents).values(tenant_id=principal.tenant_id, **item))
         except IntegrityError:
             raise AgentNameTakenError() from None
+        await check_agent_limit(session, principal.tenant_id)
         await ctx.audit(
             session,
             AuditAction.AGENT_CREATED,
@@ -206,9 +229,40 @@ async def _current(session: AsyncSession, principal: Principal, agent_id: UUID) 
     return dict(row._mapping)
 
 
+async def _stats(session: AsyncSession, principal: Principal, agent_id: UUID) -> dict[str, Any]:
+    status = executions.c.status
+    # A user cancel says nothing about the agent, so rate and latency count COMPLETED and FAILED.
+    ended = status.in_(("COMPLETED", "FAILED"))
+    row = (
+        await session.execute(
+            select(
+                func.count().label("executions"),
+                func.count().filter(status == "COMPLETED").label("completed"),
+                func.count().filter(ended).label("ended"),
+                func.max(executions.c.created_at).label("last_execution_at"),
+                func.percentile_cont(0.5)
+                .within_group(executions.c.duration_ms)
+                .filter(ended)
+                .label("p50"),
+                func.coalesce(func.sum(executions.c.cost_usd), 0).label("cost"),
+            ).where(
+                executions.c.tenant_id == principal.tenant_id, executions.c.agent_id == agent_id
+            )
+        )
+    ).one()
+    return {
+        "executions": row.executions,
+        "success_rate": row.completed / row.ended if row.ended else None,
+        "last_execution_at": row.last_execution_at,
+        "p50_duration_ms": row.p50,
+        "total_cost_usd": row.cost,
+    }
+
+
 async def get(ctx: RequestContext, principal: Principal, agent_id: UUID) -> dict[str, Any]:
     async with ctx.db.tenant_session(principal.tenant_id) as session:
-        return await _current(session, principal, agent_id)
+        item = await _current(session, principal, agent_id)
+        return {**item, "stats": await _stats(session, principal, agent_id)}
 
 
 async def patch(

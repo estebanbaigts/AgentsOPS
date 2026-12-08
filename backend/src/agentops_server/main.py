@@ -23,6 +23,7 @@ from agentops_server.modules.agents.router import router as agents_router
 from agentops_server.modules.api_keys.router import router as api_keys_router
 from agentops_server.modules.audit_logs.router import router as audit_logs_router
 from agentops_server.modules.auth.router import router as auth_router
+from agentops_server.modules.executions.router import router as executions_router
 from agentops_server.modules.invitations.router import router as invitations_router
 from agentops_server.modules.tenants.router import router as tenants_router
 from agentops_server.security.rate_limit import PreAuthRateLimitMiddleware, RateLimiter
@@ -95,4 +96,5 @@ def create_app(settings: Settings | None = None, clock: Clock = utc_now) -> Fast
     app.include_router(invitations_router, prefix=API_PREFIX)
     app.include_router(audit_logs_router, prefix=API_PREFIX)
     app.include_router(agents_router, prefix=API_PREFIX)
+    app.include_router(executions_router, prefix=API_PREFIX)
     return app

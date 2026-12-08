@@ -7,7 +7,7 @@ from httpx import AsyncClient, Response
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection
 
-from tests.conftest import post_with_cookie
+from tests.conftest import bearer, post_with_cookie
 from tests.invitations.conftest import ACCEPT, INVITATIONS, invite
 from tests.isolation.conftest import World
 
@@ -213,3 +213,115 @@ async def test_audit_details_never_name_another_tenant(
     items = response.json()["data"]
     assert "auth.tenant.switched" in {item["action"] for item in items}
     assert tenant_b.tenant_id not in json.dumps(items)
+
+
+async def _execution_reads(
+    client: AsyncClient, headers: dict[str, str], b: World
+) -> list[Response]:
+    path = f"{API}/executions/{b.execution_id}"
+    return [
+        await client.get(path, headers=headers),
+        await client.get(f"{path}/events", headers=headers),
+        await client.get(f"{path}/trace", headers=headers),
+    ]
+
+
+async def _execution_writes(
+    client: AsyncClient, headers: dict[str, str], b: World
+) -> list[Response]:
+    path = f"{API}/executions/{b.execution_id}"
+    item = {
+        "span_id": "0123456789abcdef",
+        "kind": "custom",
+        "name": "x",
+        "phase": "point",
+        "start_time": "2026-12-03T10:15:00Z",
+    }
+    return [
+        await client.post(f"{path}/events", headers=headers, json={"items": [item]}),
+        await client.post(f"{path}/complete", headers=headers, json={"status": "FAILED"}),
+    ]
+
+
+async def _b_execution(admin: AsyncConnection, b: World) -> tuple[str, int, int]:
+    row = (
+        await admin.execute(
+            text(
+                "SELECT status, span_count, (SELECT count(*) FROM spans WHERE execution_id = :e)"
+                " AS spans FROM executions WHERE id = :e"
+            ),
+            {"e": b.execution_id},
+        )
+    ).one()
+    await admin.rollback()
+    return (row.status, row.span_count, row.spans)
+
+
+async def test_execution_ids_of_another_tenant_are_404(
+    client: AsyncClient, tenant_a: World, tenant_b: World, admin: AsyncConnection
+) -> None:
+    ingest_key = await client.post(
+        f"{API}/api-keys", headers=tenant_a.owner.headers, json={"name": "i", "scopes": ["ingest"]}
+    )
+    ingest_headers = bearer(ingest_key.json()["data"]["key"])
+    owner, path = tenant_a.owner.headers, f"{API}/executions/{tenant_b.execution_id}"
+    for response in [
+        *await _execution_reads(client, owner, tenant_b),
+        *await _execution_writes(client, owner, tenant_b),
+        await client.post(f"{path}/cancel", headers=owner),
+        await client.delete(path, headers=owner),
+        *await _execution_reads(client, tenant_a.key_headers, tenant_b),
+        *await _execution_writes(client, ingest_headers, tenant_b),
+    ]:
+        assert response.status_code == 404, response.request.url
+    # Each key lacks the other scope, so it gets 403 before any lookup.
+    for response in [
+        *await _execution_writes(client, tenant_a.key_headers, tenant_b),
+        *await _execution_reads(client, ingest_headers, tenant_b),
+    ]:
+        assert response.status_code == 403, response.request.url
+    own = {"agent_id": tenant_b.agent_id, "trace_id": "f" * 32}
+    response = await client.post(f"{API}/executions", headers=owner, json=own)
+    assert response.status_code == 404
+
+    span = {
+        "type": "span",
+        "trace_id": tenant_b.trace_id,
+        "span_id": "0123456789abcdef",
+        "kind": "custom",
+        "name": "x",
+        "phase": "point",
+        "start_time": "2026-12-03T10:15:00Z",
+    }
+    completion = {"type": "completion", "trace_id": tenant_b.trace_id, "status": "FAILED"}
+    execution = {"type": "execution", "trace_id": tenant_b.trace_id, "agent_name": "shared"}
+    for headers in (ingest_headers, owner):
+        result = await client.post(
+            f"{API}/ingest", headers=headers, json={"items": [span, completion]}
+        )
+        assert [r["code"] for r in result.json()["rejected"]] == ["unknown_execution"] * 2
+    # The same trace_id opens a separate execution in tenant A: trace ids are per tenant.
+    result = await client.post(
+        f"{API}/ingest", headers=ingest_headers, json={"items": [execution, span, completion]}
+    )
+    assert result.json() == {"accepted": 3, "rejected": []}
+    listed = await _ids(client, "executions", owner, "trace_id")
+    assert tenant_b.trace_id in listed
+    assert tenant_b.execution_id not in await _ids(client, "executions", owner, "id")
+    assert await _b_execution(admin, tenant_b) == ("RUNNING", 1, 1)
+    b_agent = await client.get(f"{API}/agents/{tenant_b.agent_id}", headers=tenant_b.owner.headers)
+    assert b_agent.json()["data"]["stats"]["executions"] == 1
+
+
+async def test_execution_lists_hold_only_the_callers_rows(
+    client: AsyncClient, tenant_a: World, tenant_b: World
+) -> None:
+    for headers in (tenant_a.owner.headers, tenant_a.key_headers):
+        assert await _ids(client, "executions", headers, "id") == {tenant_a.execution_id}
+        for params in ({"agent_id": tenant_b.agent_id}, {"q": "s"}, {"metadata": "{}"}):
+            response = await client.get(f"{API}/executions", headers=headers, params=params)
+            assert tenant_b.execution_id not in response.text
+        events = await client.get(
+            f"{API}/executions/{tenant_a.execution_id}/events", headers=headers
+        )
+        assert [e["span_id"] for e in events.json()["data"]] == ["a1b2c3d4e5f60718"]
