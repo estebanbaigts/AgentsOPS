@@ -10,6 +10,7 @@ from sqlalchemy import (
     CHAR,
     Boolean,
     Column,
+    Date,
     DateTime,
     ForeignKey,
     Integer,
@@ -185,6 +186,18 @@ executions = Table(
     Column("created_at", DateTime(timezone=True), nullable=False),
 )
 
+model_prices = Table(
+    "model_prices",
+    metadata,
+    Column("id", Uuid, primary_key=True),
+    Column("provider", Text, nullable=False),
+    Column("model", Text, nullable=False),
+    Column("input_usd_per_mtok", Numeric(12, 6), nullable=False),
+    Column("output_usd_per_mtok", Numeric(12, 6), nullable=False),
+    Column("effective_from", Date, nullable=False),
+    Column("source_note", Text, nullable=False),
+)
+
 spans = Table(
     "spans",
     metadata,
@@ -208,7 +221,7 @@ spans = Table(
     Column("input_tokens", Integer),
     Column("output_tokens", Integer),
     Column("cost_usd", Numeric(14, 6)),
-    Column("price_id", Uuid),
+    Column("price_id", Uuid, ForeignKey("model_prices.id")),
     Column("cost_source", Text),
     Column("error_type", Text),
     Column("error_message_enc", LargeBinary),

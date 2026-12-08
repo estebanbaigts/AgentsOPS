@@ -62,6 +62,7 @@ EXPECTED: dict[Endpoint, tuple[str | None, str | None]] = {
     ("POST", "/api/v1/executions/{execution_id}/cancel"): ("member", None),
     ("DELETE", "/api/v1/executions/{execution_id}"): ("admin", None),
     ("POST", "/api/v1/ingest"): ("member", "ingest"),
+    ("GET", "/api/v1/model-prices"): ("viewer", "read"),
 }
 
 

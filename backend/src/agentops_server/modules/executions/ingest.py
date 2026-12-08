@@ -8,6 +8,8 @@ import json
 import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from decimal import Decimal
 from typing import Any, Final, cast
 from uuid import UUID
 
@@ -35,7 +37,9 @@ from agentops_server.modules.executions.schemas import (
     IngestItem,
     SpanEvent,
     SpanItem,
+    Usage,
 )
+from agentops_server.modules.pricing import service as pricing
 from agentops_server.security.data_keys import TenantCipher, load_cipher
 from agentops_server.security.principal import Principal
 from agentops_server.security.redaction import (
@@ -69,12 +73,33 @@ class _Batch:
     redaction: RedactionConfig
     span_counts: dict[UUID, int] = field(default_factory=dict)
     touched: set[UUID] = field(default_factory=set)
+    prices: pricing.Prices | None = None
 
     async def execution(self, condition: Any) -> service.Locked:
         row = await service.lock_execution(self.session, self.principal.tenant_id, condition)
         if row is None:
             raise service.UnknownExecutionError()
         return row
+
+    async def computed_cost(
+        self,
+        provider: str | None,
+        model: str | None,
+        at: datetime,
+        input_tokens: int | None,
+        output_tokens: int | None,
+    ) -> tuple[Decimal, UUID] | None:
+        """The cost from model_prices and the price's id, or None when no price applies."""
+        if provider is None or model is None:
+            return None
+        if input_tokens is None and output_tokens is None:
+            return None
+        if self.prices is None:
+            self.prices = await pricing.load(self.session)
+        price = pricing.find(self.prices.get(provider, []), model, at.astimezone(UTC).date())
+        if price is None:
+            return None
+        return pricing.cost(price, input_tokens, output_tokens), price.id
 
 
 type Handler = Callable[[_Batch, Any], Awaitable[None]]
@@ -88,6 +113,50 @@ def _provider_and_model(attributes: dict[str, Any]) -> tuple[str | None, str | N
     return (
         provider if provider and _PROVIDER.fullmatch(provider) else None,
         model if valid_model else None,
+    )
+
+
+async def _stored_cost(
+    batch: _Batch,
+    execution: service.Locked,
+    event: SpanEvent,
+    *,
+    provider: str | None,
+    model: str | None,
+    usage: Usage | None,
+) -> tuple[Decimal, UUID] | None:
+    """The computed cost of the span as the upsert will merge it, so it prices the stored model."""
+    c = spans.c
+    stored = (
+        await batch.session.execute(
+            select(
+                c.provider,
+                c.model,
+                c.input_tokens,
+                c.output_tokens,
+                c.cost_usd,
+                c.started_at,
+                c.ended_at,
+            ).where(
+                c.tenant_id == batch.principal.tenant_id,
+                c.execution_id == execution.id,
+                c.span_id == event.span_id,
+            )
+        )
+    ).one_or_none()
+    if stored is not None and stored.cost_usd is not None:
+        return None
+    input_tokens = None if usage is None else usage.input_tokens
+    output_tokens = None if usage is None else usage.output_tokens
+    ended, started = event.ended, event.started
+    if stored is not None:
+        provider, model = stored.provider or provider, stored.model or model
+        input_tokens = stored.input_tokens if stored.input_tokens is not None else input_tokens
+        output_tokens = stored.output_tokens if stored.output_tokens is not None else output_tokens
+        ended = stored.ended_at or ended
+        started = min(filter(None, (stored.started_at, started)), default=None)
+    return await batch.computed_cost(
+        provider, model, ended or started or batch.ctx.now, input_tokens, output_tokens
     )
 
 
@@ -125,10 +194,16 @@ async def _write_span(batch: _Batch, execution: service.Locked, event: SpanEvent
     provider, model = _provider_and_model(attributes) if llm else (None, None)
     usage = event.usage if finished else None
     cost = None if usage is None else usage.cost_usd
-    cost_source = None
-    if llm and finished:
-        cost_source = "unknown_model" if cost is None else "client_reported"
+    cost_source, price_id = None, None
     ended = event.ended
+    if llm and finished:
+        computed = await _stored_cost(
+            batch, execution, event, provider=provider, model=model, usage=usage
+        )
+        if computed is not None:
+            (cost, price_id), cost_source = computed, "computed"
+        else:
+            cost_source = "unknown_model" if cost is None else "client_reported"
 
     statement = insert(spans).values(
         id=uuid7(),
@@ -153,6 +228,7 @@ async def _write_span(batch: _Batch, execution: service.Locked, event: SpanEvent
         input_tokens=None if usage is None else usage.input_tokens,
         output_tokens=None if usage is None else usage.output_tokens,
         cost_usd=cost,
+        price_id=price_id,
         cost_source=cost_source,
         error_type=event.error.type if finished and event.error else None,
         created_at=batch.ctx.now,
@@ -191,6 +267,10 @@ async def _write_span(batch: _Batch, execution: service.Locked, event: SpanEvent
             "cost_source": case(
                 (old.cost_usd.is_(None) & new.cost_usd.is_not(None), new.cost_source),
                 else_=func.coalesce(old.cost_source, new.cost_source),
+            ),
+            "price_id": case(
+                (old.cost_usd.is_(None) & new.cost_usd.is_not(None), new.price_id),
+                else_=old.price_id,
             ),
             "attributes": case((fits, merged), else_=capped),
         },

@@ -1,0 +1,234 @@
+[
+  {
+    "provider": "anthropic",
+    "model": "claude-fable-5-2",
+    "input_usd_per_mtok": "8.00",
+    "output_usd_per_mtok": "40.00",
+    "effective_from": "2026-11-03",
+    "source_note": "claude-api skill (pricing table cached 2026-11-03), list price as of 2026-11-03"
+  },
+  {
+    "provider": "anthropic",
+    "model": "claude-mythos-5-2",
+    "input_usd_per_mtok": "8.00",
+    "output_usd_per_mtok": "40.00",
+    "effective_from": "2026-11-03",
+    "source_note": "claude-api skill (pricing table cached 2026-11-03), list price as of 2026-11-03"
+  },
+  {
+    "provider": "anthropic",
+    "model": "claude-fable-5-1",
+    "input_usd_per_mtok": "10.00",
+    "output_usd_per_mtok": "50.00",
+    "effective_from": "2026-11-03",
+    "source_note": "claude-api skill (pricing table cached 2026-11-03), list price as of 2026-11-03"
+  },
+  {
+    "provider": "anthropic",
+    "model": "claude-mythos-5-1",
+    "input_usd_per_mtok": "10.00",
+    "output_usd_per_mtok": "50.00",
+    "effective_from": "2026-11-03",
+    "source_note": "claude-api skill (pricing table cached 2026-11-03), list price as of 2026-11-03"
+  },
+  {
+    "provider": "anthropic",
+    "model": "claude-fable-5",
+    "input_usd_per_mtok": "10.00",
+    "output_usd_per_mtok": "50.00",
+    "effective_from": "2026-11-03",
+    "source_note": "claude-api skill (pricing table cached 2026-11-03), list price as of 2026-11-03"
+  },
+  {
+    "provider": "anthropic",
+    "model": "claude-opus-5-5",
+    "input_usd_per_mtok": "4.00",
+    "output_usd_per_mtok": "20.00",
+    "effective_from": "2026-11-03",
+    "source_note": "claude-api skill (pricing table cached 2026-11-03), list price as of 2026-11-03"
+  },
+  {
+    "provider": "anthropic",
+    "model": "claude-opus-5",
+    "input_usd_per_mtok": "5.00",
+    "output_usd_per_mtok": "25.00",
+    "effective_from": "2026-11-03",
+    "source_note": "claude-api skill (pricing table cached 2026-11-03), list price as of 2026-11-03"
+  },
+  {
+    "provider": "anthropic",
+    "model": "claude-opus-4-8",
+    "input_usd_per_mtok": "5.00",
+    "output_usd_per_mtok": "25.00",
+    "effective_from": "2026-11-03",
+    "source_note": "claude-api skill (pricing table cached 2026-11-03), list price as of 2026-11-03"
+  },
+  {
+    "provider": "anthropic",
+    "model": "claude-opus-4-7",
+    "input_usd_per_mtok": "5.00",
+    "output_usd_per_mtok": "25.00",
+    "effective_from": "2026-11-03",
+    "source_note": "claude-api skill (pricing table cached 2026-11-03), list price as of 2026-11-03"
+  },
+  {
+    "provider": "anthropic",
+    "model": "claude-opus-4-6",
+    "input_usd_per_mtok": "5.00",
+    "output_usd_per_mtok": "25.00",
+    "effective_from": "2026-11-03",
+    "source_note": "claude-api skill (pricing table cached 2026-11-03), list price as of 2026-11-03"
+  },
+  {
+    "provider": "anthropic",
+    "model": "claude-sonnet-5-5",
+    "input_usd_per_mtok": "2.00",
+    "output_usd_per_mtok": "10.00",
+    "effective_from": "2026-11-03",
+    "source_note": "claude-api skill (pricing table cached 2026-11-03), list price as of 2026-11-03"
+  },
+  {
+    "provider": "anthropic",
+    "model": "claude-sonnet-5",
+    "input_usd_per_mtok": "2.00",
+    "output_usd_per_mtok": "10.00",
+    "effective_from": "2026-11-03",
+    "source_note": "claude-api skill (pricing table cached 2026-11-03), list price as of 2026-11-03"
+  },
+  {
+    "provider": "anthropic",
+    "model": "claude-sonnet-4-6",
+    "input_usd_per_mtok": "3.00",
+    "output_usd_per_mtok": "15.00",
+    "effective_from": "2026-11-03",
+    "source_note": "claude-api skill (pricing table cached 2026-11-03), list price as of 2026-11-03"
+  },
+  {
+    "provider": "anthropic",
+    "model": "claude-haiku-5-5",
+    "input_usd_per_mtok": "0.10",
+    "output_usd_per_mtok": "0.50",
+    "effective_from": "2026-11-03",
+    "source_note": "claude-api skill (pricing table cached 2026-11-03; rate for prompts up to 100K tokens), list price as of 2026-11-03"
+  },
+  {
+    "provider": "anthropic",
+    "model": "claude-haiku-4-5",
+    "input_usd_per_mtok": "1.00",
+    "output_usd_per_mtok": "5.00",
+    "effective_from": "2026-11-03",
+    "source_note": "claude-api skill (pricing table cached 2026-11-03), list price as of 2026-11-03"
+  },
+  {
+    "provider": "openai",
+    "model": "gpt-6.2-astra",
+    "input_usd_per_mtok": "8.00",
+    "output_usd_per_mtok": "40.00",
+    "effective_from": "2026-12-08",
+    "source_note": "https://developers.openai.com/api/docs/pricing, list price as of 2026-12-08"
+  },
+  {
+    "provider": "openai",
+    "model": "gpt-6.2-sol",
+    "input_usd_per_mtok": "2.00",
+    "output_usd_per_mtok": "10.00",
+    "effective_from": "2026-12-08",
+    "source_note": "https://developers.openai.com/api/docs/pricing, list price as of 2026-12-08"
+  },
+  {
+    "provider": "openai",
+    "model": "gpt-6.1-sol",
+    "input_usd_per_mtok": "2.00",
+    "output_usd_per_mtok": "10.00",
+    "effective_from": "2026-12-08",
+    "source_note": "https://developers.openai.com/api/docs/pricing, list price as of 2026-12-08"
+  },
+  {
+    "provider": "openai",
+    "model": "gpt-6.1-terra",
+    "input_usd_per_mtok": "1.00",
+    "output_usd_per_mtok": "5.00",
+    "effective_from": "2026-12-08",
+    "source_note": "https://developers.openai.com/api/docs/pricing, list price as of 2026-12-08"
+  },
+  {
+    "provider": "openai",
+    "model": "gpt-6-astra",
+    "input_usd_per_mtok": "10.00",
+    "output_usd_per_mtok": "50.00",
+    "effective_from": "2026-12-08",
+    "source_note": "https://developers.openai.com/api/docs/pricing, list price as of 2026-12-08"
+  },
+  {
+    "provider": "openai",
+    "model": "gpt-6-sol",
+    "input_usd_per_mtok": "2.00",
+    "output_usd_per_mtok": "10.00",
+    "effective_from": "2026-12-08",
+    "source_note": "https://developers.openai.com/api/docs/pricing, list price as of 2026-12-08"
+  },
+  {
+    "provider": "openai",
+    "model": "gpt-6-luna",
+    "input_usd_per_mtok": "0.10",
+    "output_usd_per_mtok": "0.50",
+    "effective_from": "2026-12-08",
+    "source_note": "https://developers.openai.com/api/docs/pricing, list price as of 2026-12-08"
+  },
+  {
+    "provider": "openai",
+    "model": "gpt-5.6-sol",
+    "input_usd_per_mtok": "5.00",
+    "output_usd_per_mtok": "30.00",
+    "effective_from": "2026-12-08",
+    "source_note": "https://developers.openai.com/api/docs/pricing, list price as of 2026-12-08"
+  },
+  {
+    "provider": "openai",
+    "model": "gpt-5.6-terra",
+    "input_usd_per_mtok": "2.00",
+    "output_usd_per_mtok": "12.00",
+    "effective_from": "2026-12-08",
+    "source_note": "https://developers.openai.com/api/docs/pricing, list price as of 2026-12-08"
+  },
+  {
+    "provider": "openai",
+    "model": "gpt-5.6-luna",
+    "input_usd_per_mtok": "0.20",
+    "output_usd_per_mtok": "1.20",
+    "effective_from": "2026-12-08",
+    "source_note": "https://developers.openai.com/api/docs/pricing, list price as of 2026-12-08"
+  },
+  {
+    "provider": "openai",
+    "model": "gpt-5.5",
+    "input_usd_per_mtok": "5.00",
+    "output_usd_per_mtok": "30.00",
+    "effective_from": "2026-12-08",
+    "source_note": "https://developers.openai.com/api/docs/pricing (short-context rate, under 272K tokens), list price as of 2026-12-08"
+  },
+  {
+    "provider": "openai",
+    "model": "gpt-5.4",
+    "input_usd_per_mtok": "2.50",
+    "output_usd_per_mtok": "15.00",
+    "effective_from": "2026-12-08",
+    "source_note": "https://developers.openai.com/api/docs/pricing (short-context rate, under 272K tokens), list price as of 2026-12-08"
+  },
+  {
+    "provider": "mock",
+    "model": "mock-small",
+    "input_usd_per_mtok": "0.50",
+    "output_usd_per_mtok": "1.50",
+    "effective_from": "2026-12-08",
+    "source_note": "synthetic prices for the mock provider"
+  },
+  {
+    "provider": "mock",
+    "model": "mock-large",
+    "input_usd_per_mtok": "3.00",
+    "output_usd_per_mtok": "15.00",
+    "effective_from": "2026-12-08",
+    "source_note": "synthetic prices for the mock provider"
+  }
+]
