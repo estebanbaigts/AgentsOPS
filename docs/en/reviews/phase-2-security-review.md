@@ -1,6 +1,6 @@
 # Phase 2: Security review
 
-This document covers the security gates reached in Phase 2. Gates 1, 2 and 4 are reviewed below. Gate 3 will be added here with the executions step.
+This document covers the security gates reached in Phase 2. Gates 1, 2, 4 and 3 are reviewed below, in the order they were reached.
 
 ## Gates 1 and 2: authentication and API keys
 
@@ -96,6 +96,70 @@ Tests at the end of the step: 616 passing, 93% branch coverage, ruff, ruff forma
 
 The full list is in [security-model.md § Known limitations and residual risks](../security-model.md#known-limitations-and-residual-risks).
 
-## Gate 3
+## Gate 3: execution traces
 
-Gate 3 (execution traces persisted) is reviewed with the executions step, and its results will be added to this document.
+Date: 2026-12-07
+
+### Scope
+
+Roadmap step 9: the settings `master_key` and `master_key_id`, migration 0005 (`tenant_data_keys`, `executions` and `spans`, with forced RLS and column grants), the lazy per tenant data key service, the `/executions` endpoints, `/ingest`, the span merge rules, the totals recomputation, the agent statistics and the agent cap. Commits d0bf4a3 and 07ee464.
+
+### Method
+
+The step was built in two parts: first the foundation (settings, migration 0005, data key service), then the endpoints, ingestion, merge rules, totals and agent statistics.
+
+In the first round, three reviewers worked in parallel with one lens each: ingestion and merge, encryption and redaction, and authorization and isolation. They confirmed 10 findings, 4 of them major. The fixer fixed 9, each with a regression test that failed on the old code. The fixer rejected the tenth, unbounded agent auto-registration, and the lead then decided it: auto-registration stays, and a tenant holds at most 1000 agents. A recheck disabled each fix and watched its test fail. It also found 4 new findings, all fixed.
+
+The second round had three lenses: the fixes of the first round, gate 3 itself, and load. It reported 9 findings without grading them. 8 were fixed, each with a regression test seen failing on the old code. The ninth (the GIN index) was rejected as a performance matter, and the lead keeps the index until real volumes are measured.
+
+The final gate ran ruff, the ruff format check, strict mypy and the full suite under coverage, then 19 mutants on a scratch copy, covering the second round fixes and the agent cap. 18 mutants were killed. The gate found 3 findings, one of them major. Each was fixed after a regression test failed on the old code. No finding of the step is critical.
+
+### Findings
+
+| Severity | Problem | Outcome |
+| - | - | - |
+| Major | Two concurrent ingest batches deadlocked, and one returned 500, which rolled back its whole batch. | Fixed. The first fix used advisory locks, and the recheck replaced them (see below). |
+| Major | `/events` and `/trace` loaded and decrypted every span of an execution into one unbounded response. | Fixed. `/events` is paged (`limit` 1 to 20 with a cursor), and `/trace` returns the tree and per kind totals without payloads or attributes. |
+| Major | Merged span attributes could grow past the 256 KiB field cap. | Fixed. A merge that would pass the cap keeps the stored attributes and adds `agentops.truncated`. |
+| Major | A secret used as an object key in metadata or attributes was not redacted. | Fixed. Keys go through the detectors, and a finding rejects the request. |
+| Minor | Crafted query values (NUL, a lone surrogate, NaN, an out of range cursor) gave 500 on `GET /executions`. | Fixed: 422. |
+| Minor | `cost_source`, `provider` and `model` followed the kind of the event, not the stored kind. | Fixed. A switch to or from `llm_call` is rejected. |
+| Minor | `agentops.start_missing` stayed set when the start was known, and `attempt` was never merged. | Fixed. The first event with a start time removes the marker, and the first `attempt` other than 1 wins. |
+| Minor | The execution name, `agent_name`, the span name and `error.type` skipped redaction. | Fixed. They are rejected when a detector fires. |
+| Minor | An ingest only key could read an execution summary by replaying its `trace_id`. | Fixed. A key without `read` gets only `id`, `trace_id` and `status`. |
+| Minor | An ingest key could create unlimited agents through auto-registration. | Rejected by the fixer, then decided by the lead: auto-registration stays, and a tenant holds at most 1000 agents (409 `agent_limit`). |
+| Major (recheck) | The advisory locks added against the deadlock exhausted the shared lock table with concurrent 500 item batches. | Fixed. The locks are gone, and a transaction that hits a deadlock (SQLSTATE 40P01) reruns, up to 3 attempts. |
+| Major (recheck) | `/complete` still returned the full summary to an ingest only key. | Fixed: the same trimmed response. |
+| Not graded (recheck) | A cost cursor with a huge negative exponent gave 500. | Fixed: 422. |
+| Not graded (recheck) | Text holding the six characters `\u0000` was refused as NUL. | Fixed. Escaped backslashes are set aside before the NUL check. |
+| Not graded (round 2) | The cap measured attributes as compact JSON, while the merge measured jsonb text, so 266000 bytes were stored against a 262144 byte cap. | Fixed. Attributes are capped again in jsonb spacing, so a stored value always fits. |
+| Not graded (round 2) | A secret used as a key of JSON text in a name or an error type got past the plaintext check. | Fixed. JSON held in keys is decoded too, and the check covers the keys found inside its texts. |
+| Not graded (round 2) | Validation errors echoed the unknown keys a client sent. | Fixed. The location of an unknown field stops at its parent, in HTTP errors and in batch rejections. |
+| Not graded (round 2) | Span attributes were stored above the cap once the server markers were added. | Fixed with the first round 2 row: the cap runs after the markers are added. |
+| Not graded (round 2) | Batches took the agent creation lock after row locks, so crossing batches that registered new agents deadlocked and returned 500. | Fixed. `/ingest` takes the agent lock before any row lock when a name of the batch is missing. |
+| Not graded (round 2) | A batch queued on one execution reached the 10 s `statement_timeout` and got 500. | Fixed. Write transactions set `lock_timeout` to 5 s, and a longer wait answers 503 with `Retry-After: 1`. `/complete` now reruns on deadlock too. |
+| Not graded (round 2) | A `cost_usd` of `0E-16384` failed the whole batch with 500. | Fixed. The cost is quantized to 6 decimals at validation. |
+| Not graded (round 2) | A crafted `sort=cost_usd` cursor (`0E-999999999`, `0E+999999`) returned 500. | Fixed. The range is checked on the exact value, and the quantized value is bound. |
+| Not graded (round 2) | The GIN index `executions_metadata` is never used under RLS. | Rejected: a performance matter, not a security one. Phase 2 keeps the index and accepts the scan until real volumes are measured. Marking `jsonb_contains` `LEAKPROOF` needs a superuser change in `deploy/`, requiring `from` and `to` changes documented behaviour, and a `SECURITY DEFINER` lookup changes the RLS model. |
+| Major (final gate) | The jsonb cap measured floats as Python prints them, but Postgres prints them in fixed point (`1e-300` takes 302 characters), so span attributes were stored at 4082000 bytes, about 16 times the cap. `executions.metadata` was capped in compact JSON only and reached 286000 bytes with 22000 zero values. | Fixed. The size counts floats as Postgres prints them, and metadata is capped in jsonb spacing too. |
+| Minor (final gate) | When attributes could not fit at all, truncation kept only `agentops.truncated` and dropped `agentops.start_missing` and `agentops.redactions`, a regression of round 2. | Fixed. The client attributes are capped to the field cap minus the size of the markers, then the markers are added. |
+| Minor (final gate) | No test protected the decoding of JSON held in keys: a mutant that removed it survived. | Fixed. The test now sends a JSON key inside a JSON key, and the mutant fails. |
+
+### Verdict
+
+Gate 3 (execution traces persisted) passes: no critical finding, and no major finding is still open. The lead accepted the two points the review left open: the unused GIN index, and batches that register new agents for one tenant running one after another, since the SDK retries the 503 and a name is registered only once.
+
+Tests at the end of the step: 918 passing, 94% coverage (99% on `modules/executions`, 100% on `security/data_keys.py` and `security/redaction/truncate.py`), ruff, ruff format check and strict mypy clean.
+
+### Residual risks
+
+- Redaction is heuristic. A secret in an unrecognised format inside a name, an error type, an object key or a metadata or attribute value is stored in plaintext and shown to every reader of the tenant.
+- NUL is kept only inside encrypted payloads; `metadata` and `attributes` refuse it.
+- A deadlock reruns the transaction up to 3 attempts, and a third deadlock in a row returns 500.
+- Agent creation is serialised per tenant until commit, so a burst of batches that each register new names queues and can get 503 after 5 s. Nobody has measured it under real multi process load, and the 10 s timeout comes from the dev role settings.
+- The metadata filter does not use its GIN index under RLS.
+- `AGENTOPS_MASTER_KEY` and `AGENTOPS_MASTER_KEY_ID` are not wired into a deployed app yet, and key rotation is not implemented.
+- The reviewers' load scripts were not rerun after round 2. The lock wait fix is covered by a deterministic lock test only.
+- The float size function has no unit test of its own; two database tests cover it. Negative zero and very long mantissas are untested, but they can only shrink the stored text.
+
+The full list is in [security-model.md § Known limitations and residual risks](../security-model.md#known-limitations-and-residual-risks).

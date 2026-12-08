@@ -1,6 +1,6 @@
 # AgentOps: Product specification and system architecture
 
-Status: Phase 1, revised after the architecture review (see [reviews/phase-1-architecture-review.md](reviews/phase-1-architecture-review.md)) and awaiting approval. Nothing in this document is implemented yet.
+Status: Phase 1, revised after the architecture review (see [reviews/phase-1-architecture-review.md](reviews/phase-1-architecture-review.md)) and approved. Phase 2 implements the backend foundation: identity, tenancy, agents and the sdk side of executions; the rest arrives in later phases, as [DEVLOG.md](DEVLOG.md) records.
 
 ## 1. Product specification
 
@@ -155,8 +155,9 @@ PENDING ──▶ RUNNING ──▶ COMPLETED
 
 | Origin | From → To | Actor |
 | - | - | - |
-| sdk | (create) → RUNNING | `POST /executions` or `/ingest` create item; `started_at` from the client |
-| sdk | RUNNING → COMPLETED / FAILED / CANCELLED | completion item (`/complete` or `/ingest`) |
+| sdk | (create) → RUNNING | `POST /executions` or `/ingest` create item; `started_at` from the client, server time otherwise |
+| sdk | RUNNING → COMPLETED / FAILED | completion (`/complete` or an `/ingest` completion item) |
+| sdk | RUNNING → CANCELLED | `POST /executions/{id}/cancel`, by a member (API keys are refused) |
 | sdk | RUNNING → FAILED (`error_type = abandoned`) | reaper: no new span for `AGENTOPS_SDK_STALE_TIMEOUT_MIN` (default 30) |
 | runtime | (create) → PENDING | `POST /workflows/{id}/runs` |
 | runtime | PENDING → RUNNING | worker, `UPDATE ... WHERE status = 'PENDING' RETURNING id` (exits if 0 rows, so redelivered tasks never run twice) |
@@ -164,16 +165,21 @@ PENDING ──▶ RUNNING ──▶ COMPLETED
 | runtime | PENDING / RUNNING → CANCELLED | `POST /executions/{id}/cancel`; the runner re-reads status before each step and stops |
 | any | PENDING → re-enqueued | reaper, for runtime executions still PENDING after 5 min (lost enqueue) |
 
-Terminal states are final. Every transition is a conditional `UPDATE ... WHERE status = <expected>`. Repeating the same terminal transition is an idempotent no-op, and a different terminal status returns a 409. Late spans for a terminal execution are stored, since they happened, but they never change its status.
+The sdk rows are implemented (Phase 2, step 9), except the reaper, which comes with the worker in Phase 3 along with the runtime rows.
+
+Terminal states are final. Every transition to a terminal state is a conditional `UPDATE ... WHERE status IN ('PENDING', 'RUNNING')`, and the runtime start uses `WHERE status = 'PENDING'`. Repeating the same terminal transition is an idempotent no-op: a completion with the same status, or a cancel of a CANCELLED execution. A different terminal status returns 409 `already_terminal`. Late spans for a terminal execution are stored, since they happened, and they update its totals, but they never change its status.
 
 ### Ingestion semantics
 
 The full contract is in [api-contract.md](api-contract.md#ingestion). In short:
-- `/ingest` processes items independently and returns per-item results. Request-level errors are reserved for auth, size and envelope schema problems.
+- `/ingest` processes items in order, each in its own savepoint, and returns per-item results. Request-level errors are reserved for auth, size, envelope schema, rate limit and lock wait problems.
 - The SDK repeats the idempotent execution-create item in every batch that carries that execution's spans or completion, so a lost earlier batch never orphans later spans.
 - Span upserts merge start and end halves with fixed per-column rules: start fields are never overwritten and end fields are only filled. Retries, replays and end-before-start are therefore all safe.
+- Every span or completion write locks the execution row (`SELECT ... FOR NO KEY UPDATE`), so writers to one execution run one after another, and each recomputes the totals over committed spans.
 - Execution totals (tokens, cost) are recomputed from the execution's `llm_call` spans in the same transaction as every span batch and completion. They are never incremented.
-- Redaction runs on full values before truncation and before encryption.
+- A batch that registers a new agent takes the tenant's agent creation lock before any execution row lock, the same order as `POST /executions`. Two batches can still meet traces and rows in a different item order. Postgres then aborts one of them (deadlock, SQLSTATE 40P01), and the server reruns that whole transaction, up to 3 attempts; a third deadlock returns 500.
+- A write waits at most 5 s for a lock (`lock_timeout`, below the app role's 10 s `statement_timeout`), then answers 503 with `Retry-After: 1`, which the SDK retries.
+- Redaction runs on full values before truncation and before encryption. Names, error types and object keys stay in plaintext, so a secret found in one rejects the item instead of being redacted.
 
 ### Execution runtime (server-side)
 

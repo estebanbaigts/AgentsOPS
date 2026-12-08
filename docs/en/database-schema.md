@@ -31,12 +31,15 @@ tenants                                          # RLS: SELECT/UPDATE USING (id 
   # agentops_app: SELECT, UPDATE (name, retention_days, redaction_config, allowed_providers, quotas, deleted_at)
   # agentops_auth: SELECT (id, name, slug, is_demo, retention_days, deleted_at), INSERT (id, name, slug)
 
-tenant_data_keys                                 # tenant-owned, RLS
-  tenant_id uuid, version integer, PK (tenant_id, version)
+tenant_data_keys                                 # tenant-owned, forced RLS (migration 0005)
+  tenant_id uuid, version integer CHECK (version >= 1), PK (tenant_id, version)
   wrapped_key bytea NOT NULL                     # AES-256-GCM, AAD = (tenant_id, version, master_key_id)
-  master_key_id text NOT NULL
-  created_at timestamptz NOT NULL, retired_at timestamptz
+  master_key_id text NOT NULL                    # ID of the master key that wrapped this row
+  created_at timestamptz NOT NULL DEFAULT now(), retired_at timestamptz
+  # the tenant's first write through the execution routes creates version 1; the current DEK is the highest version not retired
   # deleting all rows of a tenant = crypto-shredding of its live data
+  # agentops_app: SELECT, INSERT; no UPDATE or DELETE
+  # agentops_auth: no grant
 
 users                                            # global identity, no tenant_id
   id uuid PK
@@ -112,7 +115,8 @@ agents                                           # tenant-owned, forced RLS
   # the length CHECKs mirror the API limits
   # agentops_app: SELECT, INSERT, UPDATE (name, description, provider, model, status, config, updated_at); no DELETE
   # agentops_auth: no grant
-  # statistics (count, success rate, last execution, cost) are computed from executions
+  # at most 1000 agents per tenant: the API takes a per tenant advisory lock, inserts, then counts
+  # statistics (count, success rate, last execution, median duration, cost) are computed from executions on each read
 
 workflows
   id uuid PK, tenant_id uuid NOT NULL, UNIQUE (tenant_id, id)
@@ -122,38 +126,42 @@ workflows
   definition jsonb NOT NULL                      # validated v1 schema; immutable
   created_by uuid, created_at timestamptz
 
-executions
+executions                                       # tenant-owned, forced RLS (migration 0005)
   id uuid PK, tenant_id uuid NOT NULL, UNIQUE (tenant_id, id)
   agent_id uuid NOT NULL, FK (tenant_id, agent_id) → agents
-  workflow_id uuid NULL, FK (tenant_id, workflow_id) → workflows
-  trace_id char(32) NOT NULL, UNIQUE (tenant_id, trace_id)   # idempotency key for creation
+  workflow_id uuid NULL                          # FK (tenant_id, workflow_id) → workflows comes with the runtime
+  trace_id char(32) NOT NULL CHECK (trace_id ~ '^[0-9a-f]{32}$'), UNIQUE (tenant_id, trace_id)   # idempotency key for creation
   origin text NOT NULL CHECK (origin IN ('sdk','runtime','demo'))
   CHECK ((origin = 'runtime') = (workflow_id IS NOT NULL))
   name text                                      # optional label from the SDK
   status text NOT NULL CHECK (status IN ('PENDING','RUNNING','COMPLETED','FAILED','CANCELLED'))
   input_enc bytea, output_enc bytea
-  metadata jsonb NOT NULL DEFAULT '{}'           # redacted, queryable tags
+  metadata jsonb NOT NULL DEFAULT '{}' CHECK (jsonb_typeof(metadata) = 'object')   # redacted, queryable tags
   started_at, ended_at timestamptz
-  last_event_at timestamptz                      # for the abandoned-execution reaper
+  last_event_at timestamptz                      # set on creation, span batches and completion (not cancel); for the abandoned-execution reaper
   duration_ms integer
   input_tokens, output_tokens, total_tokens integer NOT NULL DEFAULT 0
   cost_usd numeric(14,6)                         # see "Cost semantics"
   cost_complete boolean NOT NULL DEFAULT true
   span_count integer NOT NULL DEFAULT 0
   error_type text, error_message_enc bytea
-  created_at timestamptz NOT NULL
+  created_at timestamptz NOT NULL DEFAULT now()
 
   INDEX (tenant_id, created_at DESC, id DESC)              # default list order, retention
   INDEX (tenant_id, agent_id, created_at DESC)
   INDEX (tenant_id, status, created_at DESC)
   INDEX (tenant_id, status, last_event_at) WHERE status IN ('PENDING','RUNNING')   # reapers
-  INDEX USING gin (metadata jsonb_path_ops)                # metadata containment filter
+  INDEX USING gin (metadata jsonb_path_ops)                # meant for the metadata filter; unused under RLS (see below)
+  # agentops_app: SELECT, INSERT, DELETE, UPDATE (status, started_at, ended_at, last_event_at, duration_ms,
+  #   output_enc, input_tokens, output_tokens, total_tokens, cost_usd, cost_complete, span_count,
+  #   error_type, error_message_enc)
+  # agentops_auth: no grant
 
-spans
+spans                                            # tenant-owned, forced RLS (migration 0005)
   id uuid PK, tenant_id uuid NOT NULL
   execution_id uuid NOT NULL, FK (tenant_id, execution_id) → executions ON DELETE CASCADE
-  span_id char(16) NOT NULL, UNIQUE (tenant_id, execution_id, span_id)   # idempotent ingestion
-  parent_span_id char(16)
+  span_id char(16) NOT NULL CHECK (span_id ~ '^[0-9a-f]{16}$'), UNIQUE (tenant_id, execution_id, span_id)   # idempotent ingestion
+  parent_span_id char(16) CHECK (parent_span_id ~ '^[0-9a-f]{16}$')
   kind text NOT NULL CHECK (kind IN ('llm_call','tool_call','agent_decision','retry','error','custom'))
   name text NOT NULL
   status text NOT NULL CHECK (status IN ('ok','error','unset'))
@@ -161,17 +169,20 @@ spans
   duration_ms integer
   attempt smallint NOT NULL DEFAULT 1
   input_enc bytea, output_enc bytea
-  attributes jsonb NOT NULL DEFAULT '{}'         # redacted OTel-style attributes (+ agentops.redactions counts)
+  attributes jsonb NOT NULL DEFAULT '{}' CHECK (jsonb_typeof(attributes) = 'object')   # redacted OTel-style attributes + server markers
   provider text, model text                      # llm_call only
   input_tokens integer, output_tokens integer
-  cost_usd numeric(14,6), price_id uuid FK model_prices
+  cost_usd numeric(14,6), price_id uuid          # FK → model_prices comes with the price table (Phase 3)
   cost_source text CHECK (cost_source IN ('computed','client_reported','unknown_model'))
   error_type text, error_message_enc bytea, stack_trace_enc bytea
-  created_at timestamptz NOT NULL
+  created_at timestamptz NOT NULL DEFAULT now()
 
   INDEX (tenant_id, execution_id, started_at)
   INDEX (tenant_id, kind, started_at DESC)
   INDEX (tenant_id, provider, model, started_at DESC) WHERE kind = 'llm_call'
+  # agentops_app: SELECT, INSERT, DELETE, UPDATE (every column except id, tenant_id, execution_id,
+  #   span_id and created_at)
+  # agentops_auth: no grant
 
 model_prices                                     # global reference data; agentops_app: SELECT only
   id uuid PK
@@ -185,25 +196,42 @@ model_prices                                     # global reference data; agento
 
 ### Span merge rules
 
-Spans are written with `INSERT ... ON CONFLICT (tenant_id, execution_id, span_id) DO UPDATE`, which merges columns as follows.
+Spans are written with `INSERT ... ON CONFLICT (tenant_id, execution_id, span_id) DO UPDATE`, which merges columns as follows. `status`, `output_enc`, usage, cost and error fields come only from `end`, `point` and `complete` events; a `start` event inserts `status = unset` and leaves them NULL.
 
 | Column group | Rule |
 | - | - |
-| `kind`, `name`, `parent_span_id`, `input_enc`, `attempt` | first non-null value wins (`COALESCE(spans.x, EXCLUDED.x)`) |
-| `started_at` | `LEAST(spans.started_at, EXCLUDED.started_at)`; an end-only insert uses the end time and sets `attributes."agentops.start_missing" = true` |
-| `ended_at`, `output_enc`, `status`, usage, cost, error fields | filled only from end / complete / point events, only if currently NULL / `unset` |
-| `duration_ms` | recomputed from merged times |
-| `attributes` | `spans.attributes || EXCLUDED.attributes` (existing keys win) |
+| `kind`, `name` | set by the first event and never updated. An event that switches the kind to or from `llm_call` is rejected (`validation`), because `provider`, `model` and `cost_source` depend on it. A switch between two other kinds keeps the first kind and merges the rest. |
+| `parent_span_id`, `provider`, `model`, `input_tokens`, `output_tokens`, `error_type`, `ended_at` | first non-null value wins (`COALESCE(spans.x, EXCLUDED.x)`) |
+| `input_enc`, `output_enc`, `error_message_enc`, `stack_trace_enc` | first non-null value wins. They are encrypted after the upsert, because each blob is bound to the id of its row. |
+| `started_at` | `LEAST(spans.started_at, EXCLUDED.started_at)`. An end-only insert uses the end time and sets `attributes."agentops.start_missing" = true`, and the first later event that carries a start time removes the marker. |
+| `status` | the first value other than `unset` wins |
+| `attempt` | the column defaults to 1, so 1 stands for an attempt not yet known: the first value other than 1 wins |
+| `cost_usd` | first non-null value wins. `cost_source` comes from the event that brought the first cost, otherwise the first non-null value wins. |
+| `duration_ms` | recomputed from the merged times, clamped between 0 and 2^31-1 |
+| `attributes` | `EXCLUDED.attributes || spans.attributes`, so existing keys win. When the merged text would pass 256 KiB, the stored attributes stay as they are and get `"agentops.truncated": true`. |
 
 Every ingested event must carry `kind` and `name`, so an end-only row is always valid.
 
+Before the upsert, the server drops client attribute keys that start with `agentops.`, redacts the attributes, and caps them in the text jsonb stores (floats count as jsonb prints them, in fixed point), leaving room for its markers. It then adds `agentops.redactions` (counts per class) and `agentops.start_missing`. A stored value therefore always fits, and an event that adds nothing never sets the truncated marker.
+
+For `llm_call` spans only, `provider` comes from `gen_ai.system` (stripped, lowercased, kept only when it matches `^[a-z0-9][a-z0-9._-]{0,63}$`) and `model` from `gen_ai.response.model`, else `gen_ai.request.model` (1 to 128 printable characters). Other kinds keep both NULL.
+
 ### Cost semantics
 
-Execution totals are recomputed from the execution's `llm_call` spans, in the same transaction as each span batch and each completion:
+`cost_source` is set on `llm_call` spans by `end`, `point` and `complete` events: `client_reported` when `usage.cost_usd` is present, `unknown_model` otherwise. `computed` is not produced yet: it needs the `model_prices` table and the cost lookup of Phase 3. Other kinds store the reported cost with no `cost_source`.
 
-- `input_tokens`, `output_tokens` = `COALESCE(SUM(...), 0)`; `total_tokens` = their sum.
-- `cost_usd` = `COALESCE(SUM(cost_usd), 0)` when every `llm_call` span has a known cost (or there are none); otherwise the sum of the known costs (NULL when none is known) with `cost_complete = false`.
+Execution totals are recomputed from the execution's spans, in the same transaction as each span batch and each completion, and never incremented:
+
+- `input_tokens`, `output_tokens` = `COALESCE(SUM(...), 0)` over `llm_call` spans; `total_tokens` = their sum. Each is capped at 2^31-1.
+- `cost_usd` = `COALESCE(SUM(cost_usd), 0)` when every `llm_call` span has a known cost (or there are none); otherwise the sum of the known costs (NULL when none is known) with `cost_complete = false`. An `llm_call` span that has only started has no cost yet, so `cost_complete` stays false until it ends with one. The sum is capped at 99999999.999999.
+- `span_count` counts every span, and `last_event_at` takes the time of the write.
 - Usage on non-LLM spans is stored but never counted.
+
+A new execution starts with `cost_usd = 0`.
+
+### Metadata filter
+
+`executions_metadata` (GIN, `jsonb_path_ops`) is never used by the metadata filter of `GET /executions`. Under RLS, Postgres applies the policy before any function that is not `LEAKPROOF`, and `jsonb_contains` is not, so the containment check runs as a filter on the rows the other conditions select. Making it usable needs a superuser change, a required time window or a different RLS model, Phase 2 keeps the index and accepts that scan, because it only reads the tenant's own rows that the other filters select. The choice will be made once real volumes are measured.
 
 ### Sorting and pagination
 
@@ -295,6 +323,6 @@ Grants and policies: `agentops_app` has `INSERT, SELECT` only, with `FOR SELECT 
 ## Retention and deletion
 
 - Retention: a nightly Celery job lists tenants through the auth role, then, per tenant in its own scoped transactions, deletes in batches `executions` with `created_at < now() - retention_days` (cascading to spans and evaluation results) and old `alert_events`, and writes one audit entry per run.
-- Single execution: an admin calls `DELETE /executions/{id}`, and the deletion is audited.
-- Tenant: `DELETE /tenant` (owner, confirmed by slug) sets `deleted_at` and revokes every refresh token of the tenant, so every credential of the tenant gets 401 from then on. With the worker and `tenant_data_keys`, it will also delete all `tenant_data_keys` rows (crypto-shredding of live data, committed first), then a worker job will delete the tenant row; `ON DELETE CASCADE` removes all tenant-owned rows.
+- Single execution: an admin calls `DELETE /executions/{id}`, which deletes its spans by cascade and writes an `execution.deleted` audit row with the `trace_id`.
+- Tenant: `DELETE /tenant` (owner, confirmed by slug) sets `deleted_at` and revokes every refresh token of the tenant, so every credential of the tenant gets 401 from then on. `tenant_data_keys` exists since migration 0005, but the app role cannot delete from it. The worker will delete all `tenant_data_keys` rows (crypto-shredding of live data, committed first), then a worker job will delete the tenant row; `ON DELETE CASCADE` removes all tenant-owned rows.
 - Guarantees: deleted rows disappear from the application immediately, but their ciphertext can survive in dead tuples, WAL and backups until vacuum and backup expiry. For a deleted tenant, those copies are unreadable only once no backup still holds its wrapped keys, so the backup retention period bounds true erasure. Rotating the master key after a tenant deletion shortens that window.

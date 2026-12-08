@@ -37,7 +37,9 @@ Execution traces can contain prompts, model outputs, tool arguments, credentials
 - RBAC: `viewer` (read), `member` (+ agents, executions, workflows, evaluations), `admin` (+ keys, invitations, members ≤ own role, alert rules, retention and redaction settings), `owner` (+ owner management, ownership transfer, allowed providers, quotas, tenant deletion). FastAPI dependencies enforce it. The target's current role and the new role must both be ≤ the caller's role, so only owners change or remove an owner row or grant owner, and the last owner can be neither demoted nor removed (409 `last_owner`).
 - Every membership change, ownership transfer, settings change, tenant deletion and invitation creation locks the tenant row (`SELECT ... FOR NO KEY UPDATE`) and reads the caller's role again under that lock. Concurrent demotions therefore never leave the tenant without an owner, and a caller demoted or removed while the request waited gets 403.
 - `tests/test_route_permissions.py` lists every route. It fails if a route has no `Authorize` dependency (outside an explicit public list: `healthz`, `readyz`, register, login, refresh, the OpenAPI document and the docs), if a route has two, or if a route's `(min_role, scope)` differs from a pinned table, so an accidental downgrade fails too. WebSocket routes and mounted sub applications fail closed. A role matrix test runs caller role × target role × new role for `PATCH /tenant/members/{user_id}` and caller role × target role for `DELETE`.
-- API keys cannot create or change agents, whatever their scopes (403).
+- The `/agents` mutations answer 403 to API keys, whatever their scopes. The one way a key creates an agent is SDK auto-registration: `POST /executions` or an `/ingest` execution item that names an unknown `agent_name`. A key never changes an agent.
+- A tenant holds at most 1000 agents, through `/agents` and auto-registration alike, so an `ingest` key cannot create agents without bound. A new agent past the cap gets 409 `agent_limit` (rejection code `agent_limit` in a batch), and reusing an existing name is never refused. Agent creation takes a transaction advisory lock keyed on the tenant, inserts, then counts in the same transaction, so concurrent creates stop at exactly 1000.
+- A `trace_id` is not a secret, so a write must not let a key read an execution: an API key without the `read` scope gets only `id`, `trace_id` and `status` from a replayed `POST /executions` and from `/complete`. Cancel needs a member and refuses API keys, and deleting an execution needs an admin.
 - Tenant isolation has three layers:
   1. The tenant comes only from the credential, never from client input.
   2. Services always filter by `tenant_id`.
@@ -61,6 +63,17 @@ Redaction runs in `security/redaction` before truncation, encryption, persistenc
 
 The redactor returns counts per class, stored as `agentops.redactions` in the span attributes, so users can see that something was removed without seeing what it was. Redaction covers LLM inputs and outputs, tool arguments and results, execution input, output and metadata, exception messages and stack traces, span attributes, alert notification payloads, and log records.
 
+### Execution traces
+Every value an execution, span or completion carries goes through these steps, in this order:
+1. Schema validation: types, ranges and printable names.
+2. Plaintext checks. Execution names, agent names, span names, error types and the object keys of metadata and attributes are stored in plaintext, so the redaction engine runs over them, keys of JSON held in those strings included, at any depth. Any finding rejects the request or the item with 422 (`validation` in a batch), and the secret reaches no plaintext column and no audit row.
+3. Redaction of the full value (`input`, `output`, `metadata`, `attributes`, `error.message`, `error.stack`) with the tenant's settings. Client attribute keys that start with `agentops.` are dropped, so a client cannot forge the server markers.
+4. A JSON check that refuses NaN, Infinity and lone surrogates.
+5. Truncation to 256 KiB. `metadata` and `attributes` are measured in the text jsonb stores, floats printed in fixed point included, and span attributes keep room for the server markers, which are added after the cap.
+6. NUL is refused in `metadata` and `attributes`, because jsonb rejects it. It is kept only inside encrypted payloads.
+7. Encryption of the payloads (`input`, `output`, error message, stack trace). A span's payloads are encrypted after its upsert, because each blob is bound to the id of its row.
+8. Write.
+
 ### Agent configuration
 An agent's `config` is stored as plain jsonb and shown to every reader of the tenant, viewers and `read` keys included, so it is checked on write and rejected instead of redacted:
 - It is a JSON object of at most 16 KiB (compact UTF-8 JSON) with a nesting depth of at most 8. Keys are 1 to 64 printable characters, strings must not contain NUL, and NaN and Infinity are refused.
@@ -70,11 +83,14 @@ An agent's `config` is stored as plain jsonb and shown to every reader of the te
 - Errors never echo the rejected value.
 
 ### Encryption at rest
-- Key hierarchy: the master key (`AGENTOPS_MASTER_KEY`, 256-bit, with an ID) wraps per-tenant data keys (DEKs) in `tenant_data_keys`, using AES-256-GCM with AAD `(tenant_id, version, master_key_id)`.
+- Key hierarchy: the master key (`AGENTOPS_MASTER_KEY`, base64 of exactly 32 bytes, and its ID `AGENTOPS_MASTER_KEY_ID`, 1 to 64 printable characters) wraps per-tenant data keys (DEKs) in `tenant_data_keys`, using AES-256-GCM with AAD `(tenant_id, version, master_key_id)`. Each row stores the `master_key_id` that wrapped it, and unwrapping uses that row value in the AAD.
+- Lazy DEK: a tenant gets its first DEK on its first write through the execution routes, as version 1. When two first writes race, the insert of the loser does nothing and both read back the winner's key. Reads never create a key.
+- No cache: every request reads the tenant's wrapped DEKs through RLS and unwraps them when it needs one, so deleting a tenant's rows (crypto-shredding) takes effect at once.
+- Encrypted columns: `executions.input_enc`, `output_enc` and `error_message_enc`, and `spans.input_enc`, `output_enc`, `error_message_enc` and `stack_trace_enc`. Encryption uses the current DEK, the highest version not retired.
 - Per-value subkeys: every encrypted value is encrypted with `HKDF-SHA256(DEK, info = table ‖ column ‖ row_id)` as its key and a random 96-bit nonce. Each subkey encrypts a handful of values at most, so the GCM limit of 2^32 random nonces per key is never reached, whatever the tenant's volume.
 - AAD: length-prefixed `(format_version, tenant_id, table, column, row_id, dek_version)`. A ciphertext moved to another tenant, table, column or row fails to decrypt.
-- Blob header: `format_version ‖ dek_version ‖ nonce ‖ ciphertext+tag`. Decryption picks the DEK by its version.
-- Rotation: new DEK versions are created on a schedule (every 90 days by default), and old versions stay available for decryption. Master key rotation re-wraps every DEK (operator CLI). An optional job re-encrypts old data under the current DEK.
+- Blob header: `format_version ‖ dek_version ‖ nonce ‖ ciphertext+tag`. Decryption reads the DEK version from the header and unwraps that version.
+- Rotation (not implemented yet): new DEK versions are created on a schedule (every 90 days by default), and old versions stay available for decryption. Master key rotation re-wraps every DEK (operator CLI). An optional job re-encrypts old data under the current DEK. Until then the server loads one master key, so it can only unwrap the rows that this key wrapped.
 - Deletion is covered in [database-schema.md](database-schema.md#retention-and-deletion), including the WAL and backup caveat.
 - Volume and backup encryption are the deployer's responsibility, as the deployment guide documents.
 
@@ -95,7 +111,8 @@ Caddy terminates TLS, with automatic certificates in production and its internal
 | Invitation accept, per user | 10 per 15 min | closed (503) |
 | Per principal: user / API key | 600/min / 1200/min | open |
 
-- Size limits: 1 MiB per body, 500 items per ingestion batch, a JSON depth limit, and a 256 KiB field cap applied after redaction.
+- Size limits: 1 MiB per body, 500 items per ingestion batch, a JSON depth limit, and a 256 KiB field cap applied after redaction. An execution holds at most 10000 spans (`too_large`), a tenant at most 1000 agents (`agent_limit`), and `GET /executions/{id}/events` returns at most 20 spans per page, while `/trace` returns the tree without payloads or attributes.
+- Execution writes wait at most 5 s for a lock, then answer 503 with `Retry-After: 1`, so a writer queued behind a busy execution does not hold a connection until the 10 s `statement_timeout`.
 - Text fields (names, emails, redaction keys, agent models, the audit log `action` filter) reject C0 and C1 control characters, line and paragraph separators and bidi overrides. An agent description follows the same rule but allows newlines and tabs.
 - Shared resources are protected by `statement_timeout`, per-tenant concurrency limits on analytics, bounded analytics ranges, and runtime quotas (concurrent runs, tokens per day, cost per day).
 - Celery messages carry only IDs, while payloads stay redacted and encrypted in Postgres. The result backend is disabled, the serialiser accepts JSON only, and task arguments are hidden from logs.
@@ -105,7 +122,8 @@ Caddy terminates TLS, with automatic certificates in production and its internal
 - Logs are structlog JSON. All stdlib loggers (uvicorn, celery, httpx, sqlalchemy) are routed through structlog's `ProcessorFormatter`, with the processor order `… → redaction → JSONRenderer`. A middleware log without query values replaces Uvicorn's access log. SQLAlchemy engines use `hide_parameters=True`. The `Authorization` header, cookies and request bodies are never logged.
 - Audit events: register, login success and failure, refresh reuse detected, logout and logout-all, password change, tenant switch, invitation create, accept and revoke, member and role changes, ownership transfer, API key create and revoke, agent changes, tenant settings changes (retention, redaction, providers, quotas), execution and tenant deletion, retention runs, demo seeding. At runtime the audit table is insert-only.
 - The tenancy actions are `member.role_changed`, `member.removed`, `tenant.ownership_transferred`, `tenant.settings_updated` (with the new values, written only when a value changes), `tenant.deleted`, `invitation.created`, `invitation.accepted` and `invitation.revoked`. Admins read their tenant's rows through `GET /audit-logs`, and RLS hides every other tenant's rows.
-- The agent actions are `agent.created`, `agent.updated` (the names of the changed fields only, never the config content), `agent.activated` and `agent.deactivated`.
+- The agent actions are `agent.created`, `agent.updated` (the names of the changed fields only, never the config content), `agent.activated` and `agent.deactivated`. SDK auto-registration also writes `agent.created`, with the calling API key or user as actor and `source: sdk` in the details.
+- Deleting an execution writes `execution.deleted`, with the `trace_id` in the details.
 - `auth.tenant.switched` does not record the previous tenant id, because the target tenant's admins can read the row through `/audit-logs`.
 - A failed login is written as `auth.login.failed` with a NULL tenant and a reason: `unknown_email`, `wrong_password`, `inactive`, `not_a_member`, `no_active_tenant` or `stale_password`. The email is never stored. When the email exists, the target is the user id.
 
@@ -162,7 +180,14 @@ A critical finding blocks the phase.
 - An unknown API key prefix is rejected slightly faster than a known prefix with a wrong secret. The prefix space is 36^8 and the secret is 256 bits, so this timing does not help guess a key.
 - A correct login that overlaps a logout-all of the same user gets 401 and must be retried.
 - An invitation accepted just before its inviter is removed keeps its role, because the accept committed first.
-- Tenant deletion only marks the tenant and revokes its sessions. The purge job and crypto-shredding arrive with the worker and `tenant_data_keys`.
+- Tenant deletion only marks the tenant and revokes its sessions. `tenant_data_keys` exists, but the purge job and crypto-shredding arrive with the worker.
+- Redaction of traces is heuristic too. A secret in an unrecognised format inside a name, an error type, an object key or a metadata or attribute value is stored in plaintext and shown to every reader of the tenant.
+- NUL is kept only inside encrypted payloads. `metadata` and `attributes` refuse it (422), because jsonb cannot store it.
+- A deadlock reruns the whole transaction up to 3 attempts. A third deadlock in a row returns 500.
+- Creating a new agent takes a per tenant lock held until commit, so batches that each register new agent names for one tenant run one after another. A burst of them can queue past 5 s and get 503. Registering agents in a short transaction of their own would avoid this; the lead has not decided yet.
+- The GIN index on `executions.metadata` is never used under RLS (`jsonb_contains` is not `LEAKPROOF`), so the metadata filter checks every row the other conditions select, within the 10 s `statement_timeout`. Phase 2 accepts this until real volumes are measured.
+- The settings require `AGENTOPS_MASTER_KEY` and `AGENTOPS_MASTER_KEY_ID`, but no deployed app sets them yet: the tests generate their own, and the dev `.env` holds only the database and Redis passwords.
+- Costs are the ones the client reports (`client_reported`) until Phase 3 computes them from `model_prices`.
 - The provider list (`mock`, `openai`, `anthropic`) is a code constant until Phase 3 moves providers to configuration.
 - Agent config is checked by the same heuristic redaction engine, so a secret in an unknown format can still be stored in `config` and shown to every reader of the tenant. JSON inside a config string that repeats a key is always rejected, even when the repeat is harmless.
 - CORS is not configured yet (frontend phase), and the CSRF defence of `/auth/refresh` relies on it.

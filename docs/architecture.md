@@ -1,6 +1,6 @@
 # AgentOps : spécification produit et architecture système
 
-Statut : phase 1, révisée après la revue d'architecture (voir [reviews/phase-1-architecture-review.md](reviews/phase-1-architecture-review.md)) et en attente de validation. Rien de ce qui est décrit ici n'est encore implémenté.
+Statut : phase 1, révisée après la revue d'architecture (voir [reviews/phase-1-architecture-review.md](reviews/phase-1-architecture-review.md)) et validée. La phase 2 implémente le socle du backend : identité, tenants, agents et le côté sdk des exécutions ; le reste arrive dans les phases suivantes, comme le note [DEVLOG.md](DEVLOG.md).
 
 ## 1. Spécification produit
 
@@ -155,8 +155,9 @@ PENDING ──▶ RUNNING ──▶ COMPLETED
 
 | Origine | De → Vers | Acteur |
 | - | - | - |
-| sdk | (création) → RUNNING | élément de création de `POST /executions` ou `/ingest` ; `started_at` fourni par le client |
-| sdk | RUNNING → COMPLETED / FAILED / CANCELLED | élément de clôture (`/complete` ou `/ingest`) |
+| sdk | (création) → RUNNING | élément de création de `POST /executions` ou `/ingest` ; `started_at` fourni par le client, sinon l'heure du serveur |
+| sdk | RUNNING → COMPLETED / FAILED | clôture (`/complete` ou un élément de clôture de `/ingest`) |
+| sdk | RUNNING → CANCELLED | `POST /executions/{id}/cancel`, par un membre (les clés d'API sont refusées) |
 | sdk | RUNNING → FAILED (`error_type = abandoned`) | tâche de nettoyage (reaper) : aucun nouveau span pendant `AGENTOPS_SDK_STALE_TIMEOUT_MIN` (30 par défaut) |
 | runtime | (création) → PENDING | `POST /workflows/{id}/runs` |
 | runtime | PENDING → RUNNING | worker, `UPDATE ... WHERE status = 'PENDING' RETURNING id` (sort si 0 ligne, donc une tâche relivrée ne s'exécute jamais deux fois) |
@@ -164,16 +165,21 @@ PENDING ──▶ RUNNING ──▶ COMPLETED
 | runtime | PENDING / RUNNING → CANCELLED | `POST /executions/{id}/cancel` ; le runner relit le statut avant chaque étape et s'arrête |
 | toutes | PENDING → remise en file | tâche de nettoyage, pour les exécutions runtime encore en PENDING après 5 min (mise en file perdue) |
 
-Les états terminaux sont définitifs. Chaque transition est un `UPDATE ... WHERE status = <expected>` conditionnel. Rejouer la même transition terminale ne fait rien (idempotence), et demander un autre statut terminal renvoie un 409. Les spans qui arrivent après la fin d'une exécution sont stockés, puisqu'ils ont bien eu lieu, mais ne modifient jamais son statut.
+Les lignes sdk sont implémentées (Phase 2, étape 9), sauf la tâche de nettoyage, qui arrive avec le worker en Phase 3 en même temps que les lignes runtime.
+
+Les états terminaux sont définitifs. Chaque transition vers un état terminal est un `UPDATE ... WHERE status IN ('PENDING', 'RUNNING')` conditionnel, et le démarrage runtime utilise `WHERE status = 'PENDING'`. Rejouer la même transition terminale ne fait rien (idempotence) : une clôture avec le même statut, ou l'annulation d'une exécution déjà CANCELLED. Un autre statut terminal renvoie un 409 `already_terminal`. Les spans qui arrivent après la fin d'une exécution sont stockés, puisqu'ils ont bien eu lieu, et mettent à jour ses totaux, mais ne modifient jamais son statut.
 
 ### Sémantique de l'ingestion
 
 Le contrat complet se trouve dans [api-contract.md](api-contract.md#ingestion). En résumé :
-- `/ingest` traite chaque élément indépendamment et renvoie un résultat par élément. Les erreurs au niveau de la requête sont réservées aux problèmes d'authentification, de taille et de schéma de l'enveloppe.
+- `/ingest` traite les éléments dans l'ordre, chacun dans son propre savepoint, et renvoie un résultat par élément. Les erreurs au niveau de la requête sont réservées aux problèmes d'authentification, de taille, de schéma de l'enveloppe, de limitation de débit et d'attente de verrou.
 - Le SDK répète l'élément idempotent de création d'exécution dans chaque lot qui contient des spans ou la clôture de cette exécution. La perte d'un lot précédent ne laisse donc jamais de spans orphelins.
 - Les upserts de spans fusionnent les moitiés début et fin selon des règles fixes par colonne : les champs de début ne sont jamais écrasés et les champs de fin sont seulement complétés. Les nouvelles tentatives, les rejeux et une fin reçue avant le début sont donc tous sans risque.
+- Chaque écriture de span ou de clôture verrouille la ligne de l'exécution (`SELECT ... FOR NO KEY UPDATE`) : les écrivains d'une même exécution passent l'un après l'autre, et chacun recalcule les totaux sur les spans validés.
 - Les totaux de l'exécution (tokens, coût) sont recalculés à partir de ses spans `llm_call`, dans la même transaction que chaque lot de spans et chaque clôture. Ils ne sont jamais incrémentés.
-- Le masquage s'applique aux valeurs complètes, avant la troncature et avant le chiffrement.
+- Un lot qui enregistre un nouvel agent prend le verrou de création d'agents du tenant avant tout verrou sur une ligne d'exécution, dans le même ordre que `POST /executions`. Deux lots peuvent quand même rencontrer des traces et des lignes dans un ordre différent. Postgres interrompt alors l'un des deux (deadlock, SQLSTATE 40P01), et le serveur relance toute cette transaction, jusqu'à 3 tentatives ; un troisième deadlock renvoie un 500.
+- Une écriture attend un verrou 5 s au plus (`lock_timeout`, sous le `statement_timeout` de 10 s du rôle app), puis répond 503 avec `Retry-After: 1`, et le SDK réessaie.
+- Le masquage s'applique aux valeurs complètes, avant la troncature et avant le chiffrement. Les noms, les types d'erreur et les clés d'objet restent en clair : un secret trouvé dans l'un d'eux fait rejeter l'élément au lieu d'être masqué.
 
 ### Moteur d'exécution (runtime) côté serveur
 

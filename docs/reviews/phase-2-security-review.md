@@ -1,6 +1,6 @@
 # Phase 2 : revue de sécurité
 
-Ce document couvre les jalons de sécurité atteints pendant la Phase 2. Les jalons 1, 2 et 4 sont revus ci-dessous. Le jalon 3 sera ajouté ici avec l'étape exécutions.
+Ce document couvre les jalons de sécurité atteints pendant la Phase 2. Les jalons 1, 2, 4 et 3 sont revus ci-dessous, dans l'ordre où ils ont été atteints.
 
 ## Jalons 1 et 2 : authentification et clés d'API
 
@@ -96,6 +96,70 @@ Tests à la fin de l'étape : 616 réussis, 93 % de couverture des branches, ruf
 
 La liste complète se trouve dans [security-model.md § Limites connues et risques résiduels](../security-model.md#limites-connues-et-risques-résiduels).
 
-## Jalon 3
+## Jalon 3 : traces d'exécution
 
-Le jalon 3 (persistance des traces d'exécution) est revu avec l'étape exécutions, et ses résultats seront ajoutés à ce document.
+Date : 2026-12-07
+
+### Périmètre
+
+Étape 9 de la feuille de route : les paramètres `master_key` et `master_key_id`, la migration 0005 (`tenant_data_keys`, `executions` et `spans`, avec RLS forcée et droits par colonne), le service de clés de données par tenant créées à la demande, les endpoints `/executions`, `/ingest`, les règles de fusion des spans, le recalcul des totaux, les statistiques des agents et le plafond d'agents. Commits d0bf4a3 et 07ee464.
+
+### Méthode
+
+L'étape a été construite en deux parties : d'abord les fondations (paramètres, migration 0005, service de clés de données), puis les endpoints, l'ingestion, les règles de fusion, les totaux et les statistiques des agents.
+
+Au premier tour, trois relecteurs ont travaillé en parallèle, chacun sous un angle : ingestion et fusion, chiffrement et masquage, autorisation et isolation. Ils ont confirmé 10 constats, dont 4 majeurs. Le correcteur en a corrigé 9, chacun avec un test de non-régression qui échouait sur l'ancien code. Il a rejeté le dixième, l'enregistrement automatique d'agents sans limite, et le lead a ensuite tranché : l'enregistrement automatique reste, et un tenant compte au plus 1000 agents. Une revérification a désactivé chaque correctif et vu son test échouer. Elle a aussi trouvé 4 nouveaux constats, tous corrigés.
+
+Le deuxième tour avait trois angles : les correctifs du premier tour, le jalon 3 lui-même, et la charge. Il a signalé 9 constats sans leur attribuer de gravité. 8 ont été corrigés, chacun avec un test de non-régression vu en échec sur l'ancien code. Le neuvième (l'index GIN) a été rejeté comme question de performance, et le lead garde l'index tant que des volumes réels n'ont pas été mesurés.
+
+Le contrôle final a lancé ruff, ruff format check, mypy strict et toute la suite sous couverture, puis 19 mutants sur une copie de travail, qui couvraient les correctifs du deuxième tour et le plafond d'agents. 18 mutants ont été tués. Le contrôle a trouvé 3 constats, dont un majeur. Chacun a été corrigé après qu'un test de non-régression a échoué sur l'ancien code. Aucun constat de l'étape n'est critique.
+
+### Constats
+
+| Gravité | Problème | Résultat |
+| - | - | - |
+| Majeur | Deux lots d'ingestion concurrents entraient en deadlock, et l'un renvoyait un 500, ce qui annulait tout son lot. | Corrigé. Le premier correctif utilisait des verrous consultatifs, que la revérification a remplacés (voir plus bas). |
+| Majeur | `/events` et `/trace` chargeaient et déchiffraient tous les spans d'une exécution dans une seule réponse sans limite. | Corrigé. `/events` est paginé (`limit` de 1 à 20 avec un curseur), et `/trace` renvoie l'arbre et les totaux par kind sans payloads ni attributs. |
+| Majeur | Les attributs fusionnés d'un span pouvaient dépasser le plafond de 256 KiB par champ. | Corrigé. Une fusion qui dépasserait le plafond garde les attributs stockés et ajoute `agentops.truncated`. |
+| Majeur | Un secret utilisé comme clé d'objet dans les métadonnées ou les attributs n'était pas masqué. | Corrigé. Les clés passent par les détecteurs, et une détection rejette la requête. |
+| Mineur | Des valeurs de query forgées (NUL, un surrogate isolé, NaN, un curseur hors plage) donnaient un 500 sur `GET /executions`. | Corrigé : 422. |
+| Mineur | `cost_source`, `provider` et `model` suivaient le kind de l'événement, pas le kind stocké. | Corrigé. Un passage vers ou depuis `llm_call` est rejeté. |
+| Mineur | `agentops.start_missing` restait posé quand le début était connu, et `attempt` n'était jamais fusionné. | Corrigé. Le premier événement qui porte une heure de début retire le marqueur, et le premier `attempt` autre que 1 l'emporte. |
+| Mineur | Le nom de l'exécution, `agent_name`, le nom du span et `error.type` échappaient au masquage. | Corrigé. Ils sont rejetés quand un détecteur se déclenche. |
+| Mineur | Une clé limitée à l'ingestion pouvait lire la synthèse d'une exécution en rejouant son `trace_id`. | Corrigé. Une clé sans `read` ne reçoit que `id`, `trace_id` et `status`. |
+| Mineur | Une clé d'ingestion pouvait créer un nombre illimité d'agents par l'enregistrement automatique. | Rejeté par le correcteur, puis tranché par le lead : l'enregistrement automatique reste, et un tenant compte au plus 1000 agents (409 `agent_limit`). |
+| Majeur (revérification) | Les verrous consultatifs ajoutés contre le deadlock épuisaient la table de verrous partagée avec des lots concurrents de 500 éléments. | Corrigé. Les verrous ont disparu, et une transaction qui tombe sur un deadlock (SQLSTATE 40P01) est relancée, jusqu'à 3 tentatives. |
+| Majeur (revérification) | `/complete` renvoyait encore la synthèse complète à une clé limitée à l'ingestion. | Corrigé : la même réponse réduite. |
+| Non évalué (revérification) | Un curseur de coût avec un exposant négatif énorme donnait un 500. | Corrigé : 422. |
+| Non évalué (revérification) | Un texte qui contenait les six caractères `\u0000` était refusé comme un NUL. | Corrigé. Les backslashs échappés sont mis de côté avant la vérification du NUL. |
+| Non évalué (deuxième tour) | Le plafond mesurait les attributs en JSON compact, alors que la fusion mesurait le texte jsonb : 266000 octets étaient stockés pour un plafond de 262144 octets. | Corrigé. Les attributs sont de nouveau plafonnés avec l'espacement de jsonb, donc une valeur stockée tient toujours. |
+| Non évalué (deuxième tour) | Un secret utilisé comme clé de texte JSON dans un nom ou un type d'erreur passait la vérification du texte en clair. | Corrigé. Le JSON contenu dans les clés est aussi décodé, et la vérification couvre les clés trouvées dans ses textes. |
+| Non évalué (deuxième tour) | Les erreurs de validation renvoyaient les clés inconnues envoyées par le client. | Corrigé. L'emplacement d'un champ inconnu s'arrête à son parent, dans les erreurs HTTP comme dans les rejets de lot. |
+| Non évalué (deuxième tour) | Les attributs de span étaient stockés au-dessus du plafond une fois les marqueurs du serveur ajoutés. | Corrigé avec la première ligne du deuxième tour : le plafond s'applique après l'ajout des marqueurs. |
+| Non évalué (deuxième tour) | Les lots prenaient le verrou de création d'agents après les verrous de ligne, donc des lots croisés qui enregistraient de nouveaux agents entraient en deadlock et renvoyaient un 500. | Corrigé. `/ingest` prend le verrou d'agents avant tout verrou de ligne quand un nom du lot manque. |
+| Non évalué (deuxième tour) | Un lot en attente sur une exécution atteignait le `statement_timeout` de 10 s et recevait un 500. | Corrigé. Les transactions d'écriture fixent `lock_timeout` à 5 s, et une attente plus longue répond 503 avec `Retry-After: 1`. `/complete` est maintenant relancé lui aussi en cas de deadlock. |
+| Non évalué (deuxième tour) | Un `cost_usd` de `0E-16384` faisait échouer tout le lot avec un 500. | Corrigé. Le coût est quantifié à 6 décimales à la validation. |
+| Non évalué (deuxième tour) | Un curseur `sort=cost_usd` forgé (`0E-999999999`, `0E+999999`) renvoyait un 500. | Corrigé. La plage est vérifiée sur la valeur exacte, et c'est la valeur quantifiée qui est liée. |
+| Non évalué (deuxième tour) | L'index GIN `executions_metadata` n'est jamais utilisé sous RLS. | Rejeté : une question de performance, pas de sécurité. La phase 2 garde l'index et accepte le parcours tant que des volumes réels n'ont pas été mesurés. Marquer `jsonb_contains` `LEAKPROOF` demande un changement côté superutilisateur dans `deploy/`, exiger `from` et `to` change un comportement documenté, et une recherche `SECURITY DEFINER` change le modèle de RLS. |
+| Majeur (contrôle final) | Le plafond jsonb mesurait les flottants tels que Python les écrit, mais Postgres les écrit en virgule fixe (`1e-300` occupe 302 caractères) : des attributs de span étaient stockés à 4082000 octets, environ 16 fois le plafond. `executions.metadata` n'était plafonné qu'en JSON compact et atteignait 286000 octets avec 22000 valeurs à zéro. | Corrigé. La taille compte les flottants tels que Postgres les écrit, et les métadonnées sont elles aussi plafonnées avec l'espacement de jsonb. |
+| Mineur (contrôle final) | Quand les attributs ne pouvaient pas tenir du tout, la troncature ne gardait que `agentops.truncated` et perdait `agentops.start_missing` et `agentops.redactions`, une régression du deuxième tour. | Corrigé. Les attributs du client sont plafonnés au plafond du champ moins la taille des marqueurs, puis les marqueurs sont ajoutés. |
+| Mineur (contrôle final) | Aucun test ne protégeait le décodage du JSON contenu dans les clés : un mutant qui le supprimait survivait. | Corrigé. Le test envoie maintenant une clé JSON à l'intérieur d'une clé JSON, et le mutant échoue. |
+
+### Verdict
+
+Le jalon 3 (persistance des traces d'exécution) est validé : aucun constat critique, et aucun constat majeur encore ouvert. Le lead a accepté les deux points que la revue laissait ouverts : l'index GIN inutilisé, et les lots qui enregistrent de nouveaux agents pour un même tenant et passent l'un après l'autre, puisque le SDK relance le 503 et qu'un nom n'est enregistré qu'une fois.
+
+Tests à la fin de l'étape : 918 réussis, 94 % de couverture (99 % sur `modules/executions`, 100 % sur `security/data_keys.py` et `security/redaction/truncate.py`), ruff, ruff format check et mypy strict sans erreur.
+
+### Risques résiduels
+
+- Le masquage est heuristique. Un secret dans un format non reconnu, à l'intérieur d'un nom, d'un type d'erreur, d'une clé d'objet ou d'une valeur de métadonnée ou d'attribut, est stocké en clair et affiché à tous les lecteurs du tenant.
+- NUL n'est conservé que dans les payloads chiffrés ; `metadata` et `attributes` le refusent.
+- Un deadlock relance la transaction jusqu'à 3 tentatives, et un troisième deadlock d'affilée renvoie un 500.
+- La création d'agents est sérialisée par tenant jusqu'au commit : une rafale de lots qui enregistrent chacun de nouveaux noms fait la queue et peut recevoir un 503 après 5 s. Personne ne l'a mesuré sous une vraie charge multiprocessus, et le timeout de 10 s vient des réglages du rôle de dev.
+- Le filtre sur les métadonnées n'utilise pas son index GIN sous RLS.
+- `AGENTOPS_MASTER_KEY` et `AGENTOPS_MASTER_KEY_ID` ne sont encore reliés à aucune application déployée, et la rotation des clés n'est pas implémentée.
+- Les scripts de charge des relecteurs n'ont pas été relancés après le deuxième tour. Le correctif de l'attente de verrou n'est couvert que par un test de verrou déterministe.
+- La fonction qui mesure la taille des flottants n'a pas de test unitaire à elle ; deux tests de base de données la couvrent. Le zéro négatif et les mantisses très longues ne sont pas testés, mais ils ne peuvent que raccourcir le texte stocké.
+
+La liste complète se trouve dans [security-model.md § Limites connues et risques résiduels](../security-model.md#limites-connues-et-risques-résiduels).

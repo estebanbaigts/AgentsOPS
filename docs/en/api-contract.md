@@ -26,14 +26,15 @@ Errors use RFC 7807 `application/problem+json`:
   "status": 422, "detail": "...", "instance": "/api/v1/agents", "request_id": "...",
   "errors": [ { "loc": ["body", "name"], "msg": "..." } ] }
 ```
-- Validation errors never echo the submitted value (pydantic's `input`, `ctx` and `url` are stripped).
+- Validation errors never echo the submitted value (pydantic's `input`, `ctx` and `url` are stripped). For an unknown field, the location stops at its parent object, so the key the client chose is not echoed either.
 - Text fields (names, emails, redaction keys, the audit log `action` filter) reject C0 and C1 control characters, line and paragraph separators and bidi overrides with 422.
 - A resource from another tenant and a missing resource both return 404, never 403, so IDs cannot be probed. 403 means the resource is yours but your role or scope does not allow the action.
 - 429 responses include `Retry-After`.
+- The execution write routes (`POST /executions`, `POST /executions/{id}/events`, `POST /executions/{id}/complete` and `POST /ingest`) wait at most 5 s for a lock. Past that they answer 503 `service_unavailable` with `Retry-After: 1`, which the SDK retries.
 
 Time filters are `from` and `to`, in ISO-8601 with a timezone. The maximum range is 366 days for execution-level queries, and 90 days for span-level analytics and for sorting by duration or cost.
 
-Limits: the request body is at most 1 MiB (413 otherwise), an ingestion batch is at most 500 items, and any single payload field is at most 256 KiB. Larger values are redacted first and then truncated with a `"agentops.truncated": true` marker.
+Limits: the request body is at most 1 MiB (413 otherwise), an ingestion batch is at most 500 items, and any single payload field is at most 256 KiB. Larger values are redacted first and then truncated with a `"agentops.truncated": true` marker. `metadata` and `attributes` are measured in the text jsonb stores, where a float such as `1e-300` takes 302 characters in fixed point.
 
 ## Endpoints
 
@@ -77,33 +78,44 @@ When Redis is down, the invitation creation and accept buckets answer 503 `rate_
 ### Agents
 | Method | Path | Access |
 | - | - | - |
-| POST | /agents | member. Body: `name` (1 to 100 characters), optional `description` (at most 2000 characters, newlines and tabs allowed), `provider`, `model` (1 to 128 printable characters) and `config` (a JSON object, `{}` by default). Creates the agent with `source = ui` and `status = active` and returns 201 with the item. A name already used in the tenant gets 409 `agent_name_taken`. |
+| POST | /agents | member. Body: `name` (1 to 100 characters), optional `description` (at most 2000 characters, newlines and tabs allowed), `provider`, `model` (1 to 128 printable characters) and `config` (a JSON object, `{}` by default). Creates the agent with `source = ui` and `status = active` and returns 201 with the item. A name already used in the tenant gets 409 `agent_name_taken`. A tenant holds at most 1000 agents, so a new agent past that gets 409 `agent_limit`. |
 | GET | /agents | viewer / read. Keyset pagination ordered by `created_at` then `id`, descending. Filters: `status`, `provider`, `source`, `q` (a literal, case sensitive name prefix, so `%` and `_` match only themselves). Each item has `id`, `name`, `description`, `source`, `provider`, `model`, `status`, `config`, `created_at` and `updated_at`. |
-| GET | /agents/{agent_id} | viewer / read. Returns the item. An unknown agent or another tenant's agent gets 404. |
+| GET | /agents/{agent_id} | viewer / read. Returns the item with a `stats` object. An unknown agent or another tenant's agent gets 404. |
 | PATCH | /agents/{agent_id} | member. Fields: `name`, `description`, `provider`, `model`, `config`. A null `description`, `provider` or `model` clears it, while `name` and `config` cannot be null. `status` and `source` cannot be patched, and unknown fields get 422. `config` replaces the stored object as a whole. Values are compared as jsonb stores them, so `true`, `1` and `1.0` count as changes, and a number that jsonb rewrites (`1e20`, `-0.0`) does not. Only the fields whose value changes are written and audited, so a PATCH that changes nothing writes nothing. A name already used gets 409 `agent_name_taken`. Returns 200 with the item. |
 | POST | /agents/{agent_id}/activate, /deactivate | member. Idempotent: an agent already in that status is returned as is, with no audit row. Returns 200 with the item. |
 
-API keys cannot create or change agents: every mutation above answers 403 to an API key, whatever its scopes.
+Every mutation above answers 403 to an API key, whatever its scopes. A key with the `ingest` scope creates an agent in one way only: SDK auto-registration, when `POST /executions` or an `/ingest` execution item names an unknown `agent_name`. The agent then gets `source = sdk`, counts toward the 1000 agent cap (`agent_limit`), and writes an `agent.created` audit row with the key as actor. A key never changes an existing agent.
 
 `provider` is descriptive. It is stripped, lowercased and must match `^[a-z0-9][a-z0-9._-]{0,63}$`. It is not checked against the tenant's `allowed_providers`, which govern the server side LLM calls of Phase 3.
 
 `config` is a JSON object of at most 16 KiB (compact UTF-8 JSON) with a nesting depth of at most 8. Keys are 1 to 64 printable characters, strings must not contain NUL, and NaN and Infinity are refused (422). A key or string that contains `://` or starts with `www.` gets 422 `config_url`. When the redaction engine, run with the tenant's `redaction_config`, finds anything in a key or a value, the request gets 422 `config_secret`. Strings that hold JSON (an object, an array or a string literal) are decoded and checked the same way, so an escaped URL or secret is caught. JSON inside a string must not repeat a key (422), because a repeated key would hide an earlier value from the checks. Errors never echo the rejected value.
 
-Computed statistics (executions, success rate, last execution, latency, cost) are not returned yet. They arrive with the executions step, because the `executions` table does not exist yet.
+`stats` is computed from the agent's executions on each read, and the list does not include it:
+- `executions`: the number of executions.
+- `success_rate`: COMPLETED divided by COMPLETED + FAILED, or null when none has completed or failed. A cancel comes from a user, so it does not count.
+- `last_execution_at`: the latest `created_at`, or null.
+- `p50_duration_ms`: the median `duration_ms` of the COMPLETED and FAILED executions, or null when there are none.
+- `total_cost_usd`: the sum of the executions' `cost_usd`, so known costs only (see [cost semantics](database-schema.md#cost-semantics)), and 0 when there is none.
 
 ### Executions and traces
 | Method | Path | Access | Notes |
 | - | - | - | - |
-| POST | /executions | member / ingest | Create. Body: `trace_id`, `agent_name` or `agent_id`, `name?`, `input?`, `metadata?`, `started_at?`. Creates the execution in RUNNING with `origin = sdk`. Replaying the same `trace_id` returns 200 with the existing row. An unknown `agent_name` auto-registers an agent (`source = sdk`). An inactive agent returns 409 `agent_inactive`, for new executions only. |
-| GET | /executions | viewer / read | Filters: `agent_id`, `status`, `origin`, `provider`, `model` (the execution has a matching `llm_call` span), `from`, `to`, `min_duration_ms`, `has_error` (= FAILED), `metadata` (JSON containment), `q` (name prefix). Sort: `created_at` (default), `duration_ms`, `cost_usd`. |
-| GET | /executions/{id} | viewer / read | Includes the decrypted input and output. |
-| GET | /executions/{id}/events | viewer / read | Spans as a flat list, ordered by start time. |
-| GET | /executions/{id}/trace | viewer / read | Span tree rooted at the execution, with per-kind totals. |
-| POST | /executions/{id}/events | member / ingest | Batch of span events, with the same per-item semantics as `/ingest`. |
-| POST | /executions/{id}/complete | member / ingest | `status ∈ {COMPLETED, FAILED, CANCELLED}`, plus output or error. Sending the same terminal status again returns 200 (no-op), and a different one returns 409 `already_terminal`. |
-| POST | /executions/{id}/cancel | member | UI and runtime path. |
-| DELETE | /executions/{id} | admin | Audited. |
-| POST | /ingest | ingest | SDK batch endpoint. See below. |
+| POST | /executions | member / ingest | Body: `trace_id?` (32 lowercase hex characters; the server generates one when it is missing), exactly one of `agent_id` and `agent_name`, `name?` (1 to 100 printable characters), `input?`, `metadata?` (a JSON object), `started_at?` (server time by default). Creates the execution in RUNNING with `origin = sdk` and returns 201 with the summary. Replaying a known `trace_id` returns 200 with the existing row and changes nothing. An unknown `agent_name` auto-registers an agent (`source = sdk`), and at 1000 agents a new name gets 409 `agent_limit`. An unknown `agent_id` gets 404. An inactive agent gets 409 `agent_inactive`, for new executions only. A secret in `name`, `agent_name` or a `metadata` key gets 422. |
+| GET | /executions | viewer / read | Keyset pagination, `limit` 1 to 200 (default 50). Filters: `agent_id`, `status`, `origin`, `provider` and `model` (the execution has a matching `llm_call` span), `from` and `to` on `created_at` (`to` after `from`, at most 366 days apart), `min_duration_ms`, `has_error` (`true` means FAILED, `false` any other status), `metadata` (a JSON object of at most 2000 characters, matched by jsonb containment; NUL, NaN and lone surrogates get 422), `q` (a literal, case sensitive name prefix of 1 to 100 printable characters). Sort: `created_at` (default), `duration_ms` or `cost_usd`, always descending. The last two put nulls last and need `from` and `to` at most 90 days apart. Unknown parameters and invalid cursors get 422. Items are summaries without payloads. |
+| GET | /executions/{id} | viewer / read | The summary plus the decrypted `input`, `output` and `error_message`. |
+| GET | /executions/{id}/events | viewer / read | Spans ordered by start time then `id`, with their `attributes` and decrypted `input`, `output`, `error_message` and `stack_trace`. Keyset pagination with `limit` 1 to 20 (default 20), so one page holds a bounded amount of payload. |
+| GET | /executions/{id}/trace | viewer / read | The whole tree in one response, without payloads or attributes: `execution_id`, `trace_id`, `status`, `totals` per span kind (`count`, `input_tokens`, `output_tokens`, `cost_usd`) and `spans`, each with its `children`. A span whose parent is unknown attaches to the execution, a parent cycle is cut at its earliest span, and spans deeper than 64 levels become siblings of their parent. |
+| POST | /executions/{id}/events | member / ingest | Body: `items`, at most 500 span events, with the per item results of `/ingest`. `type` and `trace_id` are optional here, and a `trace_id` that differs from the execution's gets `validation`. An unknown execution gets 404 for the whole request. |
+| POST | /executions/{id}/complete | member / ingest | Body: `status` (`COMPLETED` or `FAILED`), `output?`, `error?` (`type` of 1 to 128 printable characters, `message?`), `ended_at?` (server time by default). Returns 200 with the summary. The same terminal status again is a no-op (200), and any other status gets 409 `already_terminal`. An execution whose origin is not `sdk` gets 422, and so does a secret in `error.type`. |
+| POST | /executions/{id}/cancel | member | Users only. A PENDING or RUNNING execution of any origin becomes CANCELLED, with `ended_at` set to server time. An execution already CANCELLED is returned as is (200), and another terminal status gets 409 `already_terminal`. |
+| DELETE | /executions/{id} | admin | Deletes the execution and its spans, writes an `execution.deleted` audit row with the `trace_id`, and returns 204. |
+| POST | /ingest | member / ingest | SDK batch endpoint. See below. |
+
+The summary of an execution has `id`, `agent_id`, `workflow_id`, `trace_id`, `origin`, `name`, `status`, `metadata`, `started_at`, `ended_at`, `last_event_at`, `duration_ms`, `input_tokens`, `output_tokens`, `total_tokens`, `cost_usd`, `cost_complete`, `span_count`, `error_type` and `created_at`.
+
+A `trace_id` is not a secret, so a write must not let a key read an execution. An API key without the `read` scope therefore gets only `id`, `trace_id` and `status` when `POST /executions` replays a known trace (200) and from `/complete`. The 201 of a creation returns the full summary of what the caller just sent.
+
+A deadlock between two writers reruns the whole transaction, up to 3 attempts.
 
 ### Runtime
 | Method | Path | Access |
@@ -176,9 +188,11 @@ An operator creates the demo environment with a CLI command, not an HTTP endpoin
 }
 ```
 
-- The response is 200: `{ "accepted": 3, "rejected": [ { "index": 1, "code": "validation | unknown_execution | agent_inactive | already_terminal | too_large", "detail": "..." } ] }`. Request-level errors are reserved for authentication (401/403), body size (413), envelope schema (422) and rate limiting (429).
-- Items are processed in order. Each item is atomic, but the batch is not. An `execution` item is an idempotent upsert keyed by `trace_id`. `span` and `completion` items reference their execution by `trace_id` and are rejected with `unknown_execution` if none exists, so the SDK repeats the `execution` item in every batch that carries that trace.
-- `phase`: `start` needs `start_time`, `end` needs `end_time`, `point` uses `start_time` for both, and `complete` carries both, for operations that have already finished, such as `trace.llm_call(latency_ms=...)`. Every phase must include `kind` and `name`. The merge rules are in [database-schema.md](database-schema.md#span-merge-rules).
-- `origin` is not accepted; the server sets `sdk`. Spans sent to a `runtime` or `demo` execution are rejected (`validation`).
-- The server processes each value in this order: validate → redact (full value) → truncate → encrypt → write. Redaction covers `input`, `output`, `metadata`, `attributes`, `error.message` and `error.stack`.
+- The response is 200: `{ "accepted": 3, "rejected": [ { "index": 1, "code": "validation | unknown_execution | agent_inactive | already_terminal | too_large | agent_limit", "detail": "..." } ] }`. Request-level errors are reserved for authentication (401/403), body size (413), envelope schema (422: `items` missing, or more than 500 items), rate limiting (429) and a lock wait past 5 s (503).
+- Rejection codes: `validation` covers schema errors, an unknown `agent_id`, a secret in a name, key or error type, NUL in metadata or attributes, a span or completion for a `runtime` or `demo` execution, and a span that switches its kind to or from `llm_call`. `unknown_execution`: no execution has this `trace_id`. `agent_inactive` and `already_terminal` mean the same as on the HTTP routes. `too_large`: the execution already holds 10000 spans and the item would add a new one. `agent_limit`: the item would register an agent past the 1000 agent cap. For a schema error, `detail` gives the field path and the error type, never the submitted value.
+- Every item needs `type` (`execution`, `span` or `completion`) and `trace_id`. Items are processed in order, each in its own savepoint: an item is atomic, but the batch is not. An `execution` item has the body of `POST /executions` and is idempotent on `trace_id`: a known `trace_id` changes nothing. `span` and `completion` items reference their execution by `trace_id` and are rejected with `unknown_execution` if none exists, so the SDK repeats the `execution` item in every batch that carries that trace. A `completion` item has the body of `/complete`.
+- `phase`: `start` needs `start_time`, `end` needs `end_time`, `point` uses `start_time` for both, and `complete` carries both (`end_time` not before `start_time`), for operations that have already finished, such as `trace.llm_call(latency_ms=...)`. Every phase must include `kind` and `name`. A `start` event brings its `start_time`, `parent_span_id`, `attempt`, `input` and `attributes`; its `end_time`, `status`, `output`, `usage` and `error` are ignored. `attempt` is 1 to 32767. Token counts are integers from 0 to 100000000, and `cost_usd` is a number from 0 to 1000000 with at most 6 decimals. The merge rules are in [database-schema.md](database-schema.md#span-merge-rules).
+- `origin` is not accepted; the server sets `sdk`. Spans and completions sent to a `runtime` or `demo` execution are rejected (`validation`).
+- The server processes each value in this order: validate, refuse secrets in plaintext names, keys and error types, redact (full value), truncate, encrypt, write. Redaction covers `input`, `output`, `metadata`, `attributes`, `error.message` and `error.stack`. Attribute keys that start with `agentops.` are dropped, because only the server writes them: `agentops.redactions` (counts per class), `agentops.start_missing` and `agentops.truncated`.
+- A batch that registers a new agent name takes the tenant's agent creation lock before it locks any execution, so batches that register agents for one tenant run one after another.
 - After each batch, the server recomputes the totals of every touched execution in the same transaction and updates `last_event_at`.

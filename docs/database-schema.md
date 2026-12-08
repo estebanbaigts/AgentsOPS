@@ -31,12 +31,15 @@ tenants                                          # RLS : SELECT/UPDATE USING (id
   # agentops_app : SELECT, UPDATE (name, retention_days, redaction_config, allowed_providers, quotas, deleted_at)
   # agentops_auth : SELECT (id, name, slug, is_demo, retention_days, deleted_at), INSERT (id, name, slug)
 
-tenant_data_keys                                 # appartient au tenant, RLS
-  tenant_id uuid, version integer, PK (tenant_id, version)
+tenant_data_keys                                 # appartient au tenant, RLS forcée (migration 0005)
+  tenant_id uuid, version integer CHECK (version >= 1), PK (tenant_id, version)
   wrapped_key bytea NOT NULL                     # AES-256-GCM, AAD = (tenant_id, version, master_key_id)
-  master_key_id text NOT NULL
-  created_at timestamptz NOT NULL, retired_at timestamptz
+  master_key_id text NOT NULL                    # ID de la clé maîtresse qui a enveloppé cette ligne
+  created_at timestamptz NOT NULL DEFAULT now(), retired_at timestamptz
+  # la première écriture du tenant par les routes des exécutions crée la version 1 ; la DEK courante est la plus haute version non retirée
   # supprimer toutes les lignes d'un tenant = crypto-effacement de ses données vivantes
+  # agentops_app : SELECT, INSERT ; pas d'UPDATE ni de DELETE
+  # agentops_auth : aucun droit
 
 users                                            # identité globale, sans tenant_id
   id uuid PK
@@ -112,7 +115,8 @@ agents                                           # appartient au tenant, RLS for
   # les CHECK de longueur reprennent les limites de l'API
   # agentops_app : SELECT, INSERT, UPDATE (name, description, provider, model, status, config, updated_at) ; pas de DELETE
   # agentops_auth : aucun droit
-  # les statistiques (nombre, taux de succès, dernière exécution, coût) sont calculées à partir des exécutions
+  # 1000 agents au plus par tenant : l'API prend un verrou consultatif par tenant, insère, puis compte
+  # les statistiques (nombre, taux de succès, dernière exécution, durée médiane, coût) sont calculées à partir des exécutions à chaque lecture
 
 workflows
   id uuid PK, tenant_id uuid NOT NULL, UNIQUE (tenant_id, id)
@@ -122,38 +126,42 @@ workflows
   definition jsonb NOT NULL                      # schéma v1 validé ; immuable
   created_by uuid, created_at timestamptz
 
-executions
+executions                                       # appartient au tenant, RLS forcée (migration 0005)
   id uuid PK, tenant_id uuid NOT NULL, UNIQUE (tenant_id, id)
   agent_id uuid NOT NULL, FK (tenant_id, agent_id) → agents
-  workflow_id uuid NULL, FK (tenant_id, workflow_id) → workflows
-  trace_id char(32) NOT NULL, UNIQUE (tenant_id, trace_id)   # clé d'idempotence pour la création
+  workflow_id uuid NULL                          # FK (tenant_id, workflow_id) → workflows arrive avec le moteur d'exécution
+  trace_id char(32) NOT NULL CHECK (trace_id ~ '^[0-9a-f]{32}$'), UNIQUE (tenant_id, trace_id)   # clé d'idempotence pour la création
   origin text NOT NULL CHECK (origin IN ('sdk','runtime','demo'))
   CHECK ((origin = 'runtime') = (workflow_id IS NOT NULL))
   name text                                      # libellé facultatif fourni par le SDK
   status text NOT NULL CHECK (status IN ('PENDING','RUNNING','COMPLETED','FAILED','CANCELLED'))
   input_enc bytea, output_enc bytea
-  metadata jsonb NOT NULL DEFAULT '{}'           # étiquettes masquées et interrogeables
+  metadata jsonb NOT NULL DEFAULT '{}' CHECK (jsonb_typeof(metadata) = 'object')   # étiquettes masquées et interrogeables
   started_at, ended_at timestamptz
-  last_event_at timestamptz                      # pour la tâche de nettoyage (reaper) des exécutions abandonnées
+  last_event_at timestamptz                      # mis à jour à la création, par les lots de spans et à la complétion (pas à l'annulation) ; pour la tâche de nettoyage (reaper) des exécutions abandonnées
   duration_ms integer
   input_tokens, output_tokens, total_tokens integer NOT NULL DEFAULT 0
   cost_usd numeric(14,6)                         # voir "Sémantique des coûts"
   cost_complete boolean NOT NULL DEFAULT true
   span_count integer NOT NULL DEFAULT 0
   error_type text, error_message_enc bytea
-  created_at timestamptz NOT NULL
+  created_at timestamptz NOT NULL DEFAULT now()
 
   INDEX (tenant_id, created_at DESC, id DESC)              # ordre par défaut des listes, rétention
   INDEX (tenant_id, agent_id, created_at DESC)
   INDEX (tenant_id, status, created_at DESC)
   INDEX (tenant_id, status, last_event_at) WHERE status IN ('PENDING','RUNNING')   # tâches de nettoyage
-  INDEX USING gin (metadata jsonb_path_ops)                # filtre d'inclusion sur metadata
+  INDEX USING gin (metadata jsonb_path_ops)                # prévu pour le filtre sur metadata ; inutilisé sous RLS (voir plus bas)
+  # agentops_app : SELECT, INSERT, DELETE, UPDATE (status, started_at, ended_at, last_event_at, duration_ms,
+  #   output_enc, input_tokens, output_tokens, total_tokens, cost_usd, cost_complete, span_count,
+  #   error_type, error_message_enc)
+  # agentops_auth : aucun droit
 
-spans
+spans                                            # appartient au tenant, RLS forcée (migration 0005)
   id uuid PK, tenant_id uuid NOT NULL
   execution_id uuid NOT NULL, FK (tenant_id, execution_id) → executions ON DELETE CASCADE
-  span_id char(16) NOT NULL, UNIQUE (tenant_id, execution_id, span_id)   # ingestion idempotente
-  parent_span_id char(16)
+  span_id char(16) NOT NULL CHECK (span_id ~ '^[0-9a-f]{16}$'), UNIQUE (tenant_id, execution_id, span_id)   # ingestion idempotente
+  parent_span_id char(16) CHECK (parent_span_id ~ '^[0-9a-f]{16}$')
   kind text NOT NULL CHECK (kind IN ('llm_call','tool_call','agent_decision','retry','error','custom'))
   name text NOT NULL
   status text NOT NULL CHECK (status IN ('ok','error','unset'))
@@ -161,17 +169,20 @@ spans
   duration_ms integer
   attempt smallint NOT NULL DEFAULT 1
   input_enc bytea, output_enc bytea
-  attributes jsonb NOT NULL DEFAULT '{}'         # attributs façon OTel, masqués (+ compteurs agentops.redactions)
+  attributes jsonb NOT NULL DEFAULT '{}' CHECK (jsonb_typeof(attributes) = 'object')   # attributs façon OTel, masqués, + marqueurs du serveur
   provider text, model text                      # llm_call uniquement
   input_tokens integer, output_tokens integer
-  cost_usd numeric(14,6), price_id uuid FK model_prices
+  cost_usd numeric(14,6), price_id uuid          # FK → model_prices arrive avec la table des prix (Phase 3)
   cost_source text CHECK (cost_source IN ('computed','client_reported','unknown_model'))
   error_type text, error_message_enc bytea, stack_trace_enc bytea
-  created_at timestamptz NOT NULL
+  created_at timestamptz NOT NULL DEFAULT now()
 
   INDEX (tenant_id, execution_id, started_at)
   INDEX (tenant_id, kind, started_at DESC)
   INDEX (tenant_id, provider, model, started_at DESC) WHERE kind = 'llm_call'
+  # agentops_app : SELECT, INSERT, DELETE, UPDATE (toutes les colonnes sauf id, tenant_id, execution_id,
+  #   span_id et created_at)
+  # agentops_auth : aucun droit
 
 model_prices                                     # données de référence globales ; agentops_app : SELECT uniquement
   id uuid PK
@@ -185,25 +196,42 @@ model_prices                                     # données de référence globa
 
 ### Règles de fusion des spans
 
-Les spans sont écrits avec `INSERT ... ON CONFLICT (tenant_id, execution_id, span_id) DO UPDATE`, qui fusionne les colonnes comme suit.
+Les spans sont écrits avec `INSERT ... ON CONFLICT (tenant_id, execution_id, span_id) DO UPDATE`, qui fusionne les colonnes comme suit. `status`, `output_enc`, l'usage, le coût et les champs d'erreur ne viennent que des événements `end`, `point` et `complete` ; un événement `start` insère `status = unset` et les laisse à NULL.
 
 | Groupe de colonnes | Règle |
 | - | - |
-| `kind`, `name`, `parent_span_id`, `input_enc`, `attempt` | la première valeur non nulle l'emporte (`COALESCE(spans.x, EXCLUDED.x)`) |
-| `started_at` | `LEAST(spans.started_at, EXCLUDED.started_at)` ; une insertion qui ne porte que la fin prend l'heure de fin et positionne `attributes."agentops.start_missing" = true` |
-| `ended_at`, `output_enc`, `status`, usage, coût, champs d'erreur | renseignés uniquement par les événements de fin / complets / ponctuels, et seulement s'ils valent encore NULL / `unset` |
-| `duration_ms` | recalculé à partir des horodatages fusionnés |
-| `attributes` | `spans.attributes || EXCLUDED.attributes` (les clés existantes l'emportent) |
+| `kind`, `name` | fixés par le premier événement et jamais modifiés. Un événement qui fait passer le kind à `llm_call` ou l'en fait sortir est rejeté (`validation`), parce que `provider`, `model` et `cost_source` en dépendent. Un changement entre deux autres kinds garde le premier kind et fusionne le reste. |
+| `parent_span_id`, `provider`, `model`, `input_tokens`, `output_tokens`, `error_type`, `ended_at` | la première valeur non nulle l'emporte (`COALESCE(spans.x, EXCLUDED.x)`) |
+| `input_enc`, `output_enc`, `error_message_enc`, `stack_trace_enc` | la première valeur non nulle l'emporte. Ces colonnes sont chiffrées après l'upsert, parce que chaque blob est lié à l'id de sa ligne. |
+| `started_at` | `LEAST(spans.started_at, EXCLUDED.started_at)`. Une insertion qui ne porte que la fin prend l'heure de fin et positionne `attributes."agentops.start_missing" = true`, et le premier événement suivant qui porte une heure de début retire ce marqueur. |
+| `status` | la première valeur autre que `unset` l'emporte |
+| `attempt` | la colonne vaut 1 par défaut, donc 1 représente une tentative encore inconnue : la première valeur autre que 1 l'emporte |
+| `cost_usd` | la première valeur non nulle l'emporte. `cost_source` vient de l'événement qui a apporté le premier coût, sinon la première valeur non nulle l'emporte. |
+| `duration_ms` | recalculé à partir des heures fusionnées, borné entre 0 et 2^31-1 |
+| `attributes` | `EXCLUDED.attributes || spans.attributes`, donc les clés existantes l'emportent. Quand le texte fusionné dépasserait 256 KiB, les attributs stockés restent tels quels et reçoivent `"agentops.truncated": true`. |
 
 Chaque événement ingéré doit porter `kind` et `name`, donc une ligne créée par un événement de fin seul reste toujours valide.
 
+Avant l'upsert, le serveur retire les clés d'attributs du client qui commencent par `agentops.`, masque les attributs et les plafonne dans le texte que stocke jsonb (les flottants comptent tels que jsonb les écrit, en virgule fixe), en gardant de la place pour ses marqueurs. Il ajoute ensuite `agentops.redactions` (nombre par classe) et `agentops.start_missing`. Une valeur stockée tient donc toujours dans la limite, et un événement qui n'ajoute rien ne pose jamais le marqueur de troncature.
+
+Pour les spans `llm_call` seulement, `provider` vient de `gen_ai.system` (nettoyé des espaces, mis en minuscules, gardé seulement s'il correspond à `^[a-z0-9][a-z0-9._-]{0,63}$`) et `model` vient de `gen_ai.response.model`, sinon de `gen_ai.request.model` (1 à 128 caractères imprimables). Les autres kinds les laissent tous deux à NULL.
+
 ### Sémantique des coûts
 
-Les totaux d'une exécution sont recalculés à partir de ses spans `llm_call`, dans la même transaction que chaque lot de spans et que chaque clôture :
+Les événements `end`, `point` et `complete` renseignent `cost_source` sur les spans `llm_call` : `client_reported` quand `usage.cost_usd` est présent, `unknown_model` sinon. `computed` n'est pas encore produit : il lui faut la table `model_prices` et la recherche de coût de la Phase 3. Les autres kinds stockent le coût déclaré sans `cost_source`.
 
-- `input_tokens`, `output_tokens` = `COALESCE(SUM(...), 0)` ; `total_tokens` = leur somme.
-- `cost_usd` = `COALESCE(SUM(cost_usd), 0)` quand tous les spans `llm_call` ont un coût connu (ou qu'il n'y en a aucun) ; sinon, c'est la somme des coûts connus (NULL si aucun n'est connu) avec `cost_complete = false`.
+Les totaux d'une exécution sont recalculés à partir de ses spans, dans la même transaction que chaque lot de spans et que chaque clôture, et ne sont jamais incrémentés :
+
+- `input_tokens`, `output_tokens` = `COALESCE(SUM(...), 0)` sur les spans `llm_call` ; `total_tokens` = leur somme. Chacun est plafonné à 2^31-1.
+- `cost_usd` = `COALESCE(SUM(cost_usd), 0)` quand tous les spans `llm_call` ont un coût connu (ou qu'il n'y en a aucun) ; sinon, c'est la somme des coûts connus (NULL si aucun n'est connu) avec `cost_complete = false`. Un span `llm_call` qui a seulement démarré n'a pas encore de coût, donc `cost_complete` reste à false jusqu'à ce qu'il se termine avec un coût. La somme est plafonnée à 99999999.999999.
+- `span_count` compte tous les spans, et `last_event_at` prend l'heure de l'écriture.
 - L'usage déclaré sur les spans non LLM est stocké mais jamais compté.
+
+Une nouvelle exécution démarre avec `cost_usd = 0`.
+
+### Filtre sur les métadonnées
+
+`executions_metadata` (GIN, `jsonb_path_ops`) n'est jamais utilisé par le filtre sur les métadonnées de `GET /executions`. Sous RLS, Postgres applique la politique avant toute fonction qui n'est pas `LEAKPROOF`, et `jsonb_contains` ne l'est pas : le test d'inclusion s'exécute donc comme un filtre sur les lignes que les autres conditions sélectionnent. Le rendre utilisable demande un changement côté superutilisateur, une fenêtre de temps obligatoire ou un autre modèle de RLS, La phase 2 garde l'index et accepte ce parcours, parce qu'il ne lit que les lignes du tenant retenues par les autres filtres. Le choix se fera quand des volumes réels auront été mesurés.
 
 ### Tri et pagination
 
@@ -295,6 +323,6 @@ Droits et politiques : `agentops_app` n'a que `INSERT, SELECT`, avec `FOR SELECT
 ## Rétention et suppression
 
 - Rétention : une tâche Celery nocturne liste les tenants via le rôle auth puis, pour chaque tenant et dans ses propres transactions limitées à ce tenant, supprime par lots les `executions` dont `created_at < now() - retention_days` (avec cascade vers les spans et les résultats d'évaluation) ainsi que les anciens `alert_events`. Elle écrit une entrée d'audit par passage.
-- Exécution isolée : un admin appelle `DELETE /executions/{id}`, et la suppression est auditée.
-- Tenant : `DELETE /tenant` (owner, confirmation par le slug) renseigne `deleted_at` et révoque tous les jetons de rafraîchissement du tenant, si bien que tous les identifiants du tenant reçoivent ensuite un 401. Avec le worker et `tenant_data_keys`, la suppression effacera aussi toutes les lignes de `tenant_data_keys` (crypto-effacement des données vivantes, validé en premier), puis une tâche du worker supprimera la ligne du tenant ; `ON DELETE CASCADE` retirera toutes les lignes qui lui appartiennent.
+- Exécution isolée : un admin appelle `DELETE /executions/{id}`, qui supprime ses spans par cascade et écrit une ligne d'audit `execution.deleted` avec le `trace_id`.
+- Tenant : `DELETE /tenant` (owner, confirmation par le slug) renseigne `deleted_at` et révoque tous les jetons de rafraîchissement du tenant, si bien que tous les identifiants du tenant reçoivent ensuite un 401. `tenant_data_keys` existe depuis la migration 0005, mais le rôle app ne peut pas y supprimer de ligne. Le worker supprimera toutes les lignes de `tenant_data_keys` (crypto-effacement des données vivantes, validé en premier), puis une tâche du worker supprimera la ligne du tenant ; `ON DELETE CASCADE` retirera toutes les lignes qui lui appartiennent.
 - Garanties : les lignes supprimées disparaissent immédiatement de l'application, mais leur texte chiffré peut subsister dans les tuples morts, le WAL et les sauvegardes jusqu'au passage du vacuum et à l'expiration des sauvegardes. Pour un tenant supprimé, ces copies ne deviennent illisibles qu'une fois qu'aucune sauvegarde ne contient plus ses clés enveloppées : la durée de rétention des sauvegardes borne donc l'effacement réel. Faire tourner la clé maîtresse après la suppression d'un tenant raccourcit cette fenêtre.

@@ -6,7 +6,7 @@ AgentOps est une plateforme d'observabilité, d'évaluation et de fiabilité pou
 
 ## État
 
-La phase 1 (architecture) est approuvée. La phase 2 (fondations du backend) est en cours. Cette section ne liste que ce qui est implémenté et validé, et elle est mise à jour à la fin de chaque phase.
+La phase 1 (architecture) est approuvée. La phase 2 (fondations du backend) est terminée, en attente du point de contrôle de fin de phase. Cette section ne liste que ce qui est implémenté et validé, et elle est mise à jour à la fin de chaque phase.
 
 | Domaine | État |
 | - | - |
@@ -15,7 +15,7 @@ La phase 1 (architecture) est approuvée. La phase 2 (fondations du backend) est
 | Backend : authentification et clés d'API | Implémenté et testé (479 tests, 93 % de couverture) |
 | Backend : tenants (membres, invitations, paramètres, journaux d'audit, RBAC) | Implémenté et testé (616 tests, 93 % de couverture) |
 | Backend : agents | Implémenté et testé (725 tests, 93 % de couverture) |
-| Backend : exécutions | Non démarré |
+| Backend : exécutions, ingestion et chiffrement des traces | Implémenté et testé (918 tests, 94 % de couverture) |
 | SDK, frontend, infra | Non démarré |
 
 ## Documentation
