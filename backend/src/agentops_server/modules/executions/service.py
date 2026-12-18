@@ -584,18 +584,38 @@ def _json_object(text: str) -> dict[str, Any]:
     return value
 
 
-def _filters(principal: Principal, query: Any) -> list[ColumnElement[bool]]:
+def scope_filters(principal: Principal, query: Any) -> list[ColumnElement[bool]]:
+    """Tenant, agent_id, status, origin and the created_at window, shared with analytics."""
     c = executions.c
     conditions: list[ColumnElement[bool]] = [c.tenant_id == principal.tenant_id]
     for column in ("agent_id", "status", "origin"):
         if (value := getattr(query, column)) is not None:
             conditions.append(c[column] == value)
-    if query.has_error is not None:
-        conditions.append((c.status == "FAILED") if query.has_error else (c.status != "FAILED"))
     if query.from_ is not None:
         conditions.append(c.created_at >= query.from_)
     if query.to is not None:
         conditions.append(c.created_at < query.to)
+    return conditions
+
+
+def llm_filter(query: Any) -> list[ColumnElement[bool]]:
+    """At the execution level, provider and model mean a matching llm_call span exists."""
+    if query.provider is None and query.model is None:
+        return []
+    c = executions.c
+    llm = [spans.c.tenant_id == c.tenant_id, spans.c.execution_id == c.id]
+    llm.append(spans.c.kind == "llm_call")
+    for column in ("provider", "model"):
+        if (value := getattr(query, column)) is not None:
+            llm.append(spans.c[column] == value)
+    return [exists().where(*llm)]
+
+
+def _filters(principal: Principal, query: Any) -> list[ColumnElement[bool]]:
+    c = executions.c
+    conditions = scope_filters(principal, query) + llm_filter(query)
+    if query.has_error is not None:
+        conditions.append((c.status == "FAILED") if query.has_error else (c.status != "FAILED"))
     if query.min_duration_ms is not None:
         conditions.append(c.duration_ms >= query.min_duration_ms)
     if query.metadata is not None:
@@ -603,13 +623,6 @@ def _filters(principal: Principal, query: Any) -> list[ColumnElement[bool]]:
     if query.q is not None:
         # autoescape makes %, _ and the escape character literal.
         conditions.append(c.name.startswith(query.q, autoescape=True))
-    if query.provider is not None or query.model is not None:
-        llm = [spans.c.tenant_id == c.tenant_id, spans.c.execution_id == c.id]
-        llm.append(spans.c.kind == "llm_call")
-        for column in ("provider", "model"):
-            if (value := getattr(query, column)) is not None:
-                llm.append(spans.c[column] == value)
-        conditions.append(exists().where(*llm))
     return conditions
 
 
