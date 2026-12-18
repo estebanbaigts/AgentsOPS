@@ -98,7 +98,7 @@ An agent's `config` is stored as plain jsonb and shown to every reader of the te
 Caddy terminates TLS, with automatic certificates in production and its internal CA locally. The SDK refuses plain HTTP except to loopback hosts. Postgres and Redis traffic stays on the internal Docker network, and `sslmode=verify-full` is supported for managed databases.
 
 ### Abuse protection
-- Rate limiting uses a sliding window in Redis, applied by one atomic Lua script. 429 responses carry `Retry-After`. The buckets:
+- Rate limiting uses a sliding window in Redis, applied by one atomic Lua script. The two analytics rows are different: they count requests in flight instead of requests per window. 429 responses carry `Retry-After`. The buckets:
 
 | Bucket | Limit | When Redis is down |
 | - | - | - |
@@ -110,11 +110,14 @@ Caddy terminates TLS, with automatic certificates in production and its internal
 | Invitation creation, per tenant | 100/hour | closed (503) |
 | Invitation accept, per user | 10 per 15 min | closed (503) |
 | Per principal: user / API key | 600/min / 1200/min | open |
+| Analytics in flight, per tenant | 4 at a time (429 `analytics_busy`) | open |
+| Analytics in flight, per API process | 8 at a time (429 `analytics_busy`) | applies (kept in process memory) |
 
 - Size limits: 1 MiB per body, 500 items per ingestion batch, a JSON depth limit, and a 256 KiB field cap applied after redaction. An execution holds at most 10000 spans (`too_large`), a tenant at most 1000 agents (`agent_limit`), and `GET /executions/{id}/events` returns at most 20 spans per page, while `/trace` returns the tree without payloads or attributes.
 - Execution writes wait at most 5 s for a lock, then answer 503 with `Retry-After: 1`, so a writer queued behind a busy execution does not hold a connection until the 10 s `statement_timeout`.
 - Text fields (names, emails, redaction keys, agent models, the audit log `action` filter) reject C0 and C1 control characters, line and paragraph separators and bidi overrides. An agent description follows the same rule but allows newlines and tabs.
-- Shared resources are protected by `statement_timeout`, per-tenant concurrency limits on analytics, bounded analytics ranges, and runtime quotas (concurrent runs, tokens per day, cost per day).
+- Shared resources are protected by `statement_timeout`, the analytics limits below, and runtime quotas (concurrent runs, tokens per day, cost per day).
+- Analytics: every request runs in one transaction with `statement_timeout` lowered to 3 s, and a statement cancelled by it answers 503 `analytics_timeout` with `Retry-After: 5`. A tenant has at most 4 analytics requests in flight, counted in Redis by one Lua script, and a process at most 8, so tenants together cannot take all 15 pooled connections of a process. Both answer 429 `analytics_busy` with `Retry-After: 1`. When Redis is down, the tenant count fails open with a warning in the logs, and the process cap still holds. Windows are capped at 366 days on execution-level routes and 90 days on span-level routes, may not start before 2000-01-01, and are checked before a slot is taken. Timeseries refuses more than 2000 buckets.
 - Celery messages carry only IDs, while payloads stay redacted and encrypted in Postgres. The result backend is disabled, the serialiser accepts JSON only, and task arguments are hidden from logs.
 - The frontend relies on React escaping, never uses `dangerouslySetInnerHTML` for trace content, sets a strict CSP, and renders JSON payloads as text.
 
@@ -170,7 +173,7 @@ A critical finding blocks the phase.
 - Redaction is heuristic. A secret in an unrecognised format inside free text can still be stored (encrypted). Users should not send secrets to their agents.
 - The master key lives in the process environment, so a compromised API or worker host can decrypt data. KMS integration is future work.
 - Members with the `viewer` role see decrypted payloads, because there are no field-level permissions yet.
-- When Redis is unavailable, rate limiting fails closed on the auth buckets (503 `rate_limiter_unavailable`) and open on the pre-auth and per-principal buckets, to avoid dropping telemetry.
+- When Redis is unavailable, rate limiting fails closed on the auth buckets (503 `rate_limiter_unavailable`) and open on the pre-auth and per-principal buckets, to avoid dropping telemetry. The per tenant analytics limit fails open too, and the per process cap of 8 then bounds the load.
 - SDK-side redaction runs in the customer's process, and the server cannot enforce it.
 - Registration reveals whether an email already has an account (409). Rate limits mitigate this; the fix (email verification) needs email infrastructure.
 - Deleted data can persist in WAL and backups until they expire.
@@ -192,3 +195,6 @@ A critical finding blocks the phase.
 - The provider list (`mock`, `openai`, `anthropic`) is a code constant until Phase 3 moves providers to configuration.
 - Agent config is checked by the same heuristic redaction engine, so a secret in an unknown format can still be stored in `config` and shown to every reader of the tenant. JSON inside a config string that repeats a key is always rejected, even when the repeat is harmless.
 - CORS is not configured yet (frontend phase), and the CSRF defence of `/auth/refresh` relies on it.
+- An analytics slot can leak when a worker crashes, when the release fails during a Redis outage, or when a request is cancelled a second time while its slot is being settled. A leaked slot stays taken while the tenant keeps getting requests through, and frees within 60 s once the tenant stops. A sorted set of request ids would remove this if it is ever seen.
+- The analytics process cap of 8 is a constant chosen for SQLAlchemy's default pool (5 + 10). It is not read from the engine, so it must change with the pool size.
+- `by_provider` on `/analytics/costs` has no cap, and its size grows with the number of free text providers that SDK users send.

@@ -6,7 +6,7 @@ AgentOps is an observability, evaluation and reliability platform for AI agents.
 
 ## Status
 
-Phase 1 (architecture) is approved. Phase 2 (backend foundation) is complete, pending the end of phase checkpoint. Phase 3 (observability and runtime) has started: model prices and the cost lookup are done. This section lists only what is implemented and validated, and it is updated at the end of each phase.
+Phase 1 (architecture) is approved. Phase 2 (backend foundation) is complete, pending the end of phase checkpoint. Phase 3 (observability and runtime) has started: model prices, the cost lookup and analytics are done. This section lists only what is implemented and validated, and it is updated at the end of each phase.
 
 | Area | State |
 | - | - |
@@ -17,6 +17,7 @@ Phase 1 (architecture) is approved. Phase 2 (backend foundation) is complete, pe
 | Backend: agents | Implemented and tested (725 tests, 93% coverage) |
 | Backend: executions, ingestion and trace encryption | Implemented and tested (918 tests, 94% coverage) |
 | Backend: model prices and cost lookup | Implemented and tested (978 tests, 94% coverage) |
+| Backend: analytics | Implemented and tested (1015 tests, 94% coverage) |
 | SDK, frontend, infra | Not started |
 
 ## Documentation

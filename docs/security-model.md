@@ -98,7 +98,7 @@ La `config` d'un agent est stockée en jsonb brut et affichée à tous les lecte
 Caddy termine TLS, avec des certificats automatiques en production et sa CA interne en local. Le SDK refuse le HTTP en clair, sauf vers des hôtes loopback. Le trafic Postgres et Redis reste sur le réseau Docker interne, et `sslmode=verify-full` est pris en charge pour les bases managées.
 
 ### Protection contre les abus
-- La limitation de débit utilise une fenêtre glissante dans Redis, appliquée par un seul script Lua atomique. Les réponses 429 portent `Retry-After`. Les compartiments :
+- La limitation de débit utilise une fenêtre glissante dans Redis, appliquée par un seul script Lua atomique. Les deux lignes de l'analytique font exception : elles comptent les requêtes en cours, et non les requêtes par fenêtre. Les réponses 429 portent `Retry-After`. Les compartiments :
 
 | Compartiment | Limite | Quand Redis est indisponible |
 | - | - | - |
@@ -110,11 +110,14 @@ Caddy termine TLS, avec des certificats automatiques en production et sa CA inte
 | Création d'invitation, par tenant | 100/heure | fermé (503) |
 | Acceptation d'invitation, par utilisateur | 10 par 15 min | fermé (503) |
 | Par principal : utilisateur / clé d'API | 600/min / 1200/min | ouvert |
+| Analytique en cours, par tenant | 4 à la fois (429 `analytics_busy`) | ouvert |
+| Analytique en cours, par processus d'API | 8 à la fois (429 `analytics_busy`) | appliquée (gardée en mémoire dans le processus) |
 
 - Limites de taille : 1 MiB par corps de requête, 500 éléments par lot d'ingestion, une limite de profondeur JSON, et un plafond de 256 KiB par champ appliqué après masquage. Une exécution contient au plus 10000 spans (`too_large`), un tenant au plus 1000 agents (`agent_limit`), et `GET /executions/{id}/events` renvoie au plus 20 spans par page, alors que `/trace` renvoie l'arbre sans payloads ni attributs.
 - Les écritures d'exécution attendent un verrou 5 s au plus, puis répondent 503 avec `Retry-After: 1` : un écrivain en file derrière une exécution occupée ne garde pas une connexion jusqu'au `statement_timeout` de 10 s.
 - Les champs texte (noms, emails, clés de masquage, modèles des agents, filtre `action` des journaux d'audit) refusent les caractères de contrôle C0 et C1, les séparateurs de ligne et de paragraphe et les surcharges bidi. La description d'un agent suit la même règle, mais accepte les retours à la ligne et les tabulations.
-- Les ressources partagées sont protégées par `statement_timeout`, des limites de concurrence par tenant sur l'analytique, des plages analytiques bornées et des quotas du moteur d'exécution (runtime) : exécutions concurrentes, tokens par jour, coût par jour.
+- Les ressources partagées sont protégées par `statement_timeout`, les limites de l'analytique décrites ci-dessous et des quotas du moteur d'exécution (runtime) : exécutions concurrentes, tokens par jour, coût par jour.
+- Analytique : chaque requête tourne dans une transaction où `statement_timeout` est abaissé à 3 s, et une instruction annulée par ce délai répond 503 `analytics_timeout` avec `Retry-After: 5`. Un tenant a au plus 4 requêtes d'analytique en cours, comptées dans Redis par un script Lua, et un processus au plus 8 : à eux tous, les tenants ne peuvent donc pas prendre les 15 connexions du pool d'un processus. Les deux limites répondent 429 `analytics_busy` avec `Retry-After: 1`. Quand Redis est en panne, le compteur par tenant échoue en mode ouvert avec un avertissement dans les logs, et le plafond par processus tient toujours. Les fenêtres sont plafonnées à 366 jours sur les routes au niveau des exécutions et à 90 jours sur les routes au niveau des spans, ne peuvent pas commencer avant le 2000-01-01, et sont vérifiées avant la prise d'un slot. Timeseries refuse plus de 2000 intervalles.
 - Les messages Celery ne transportent que des ID, et les payloads restent masqués et chiffrés dans Postgres. Le result backend est désactivé, le sérialiseur n'accepte que du JSON, et les arguments des tâches n'apparaissent pas dans les logs.
 - Le frontend s'appuie sur l'échappement de React, n'utilise jamais `dangerouslySetInnerHTML` pour le contenu des traces, pose une CSP stricte et affiche les payloads JSON en texte brut.
 
@@ -170,7 +173,7 @@ Un constat critique bloque la phase.
 - Le masquage est heuristique. Un secret dans un format non reconnu, au milieu de texte libre, peut quand même être stocké (chiffré). Les utilisateurs ne doivent pas envoyer de secrets à leurs agents.
 - La clé maîtresse réside dans l'environnement du processus : un hôte API ou worker compromis peut déchiffrer les données. L'intégration d'un KMS viendra plus tard.
 - Les membres de rôle `viewer` voient les payloads déchiffrés, faute de permissions au niveau des champs pour l'instant.
-- Quand Redis est indisponible, la limitation de débit échoue en mode fermé sur les compartiments d'authentification (503 `rate_limiter_unavailable`) et en mode ouvert sur les compartiments avant authentification et par principal, pour ne pas perdre de télémétrie.
+- Quand Redis est indisponible, la limitation de débit échoue en mode fermé sur les compartiments d'authentification (503 `rate_limiter_unavailable`) et en mode ouvert sur les compartiments avant authentification et par principal, pour ne pas perdre de télémétrie. La limite d'analytique par tenant échoue aussi en mode ouvert, et c'est alors le plafond de 8 par processus qui borne la charge.
 - Le masquage côté SDK s'exécute dans le processus du client, et le serveur ne peut pas l'imposer.
 - L'inscription révèle si un email a déjà un compte (409). Les limites de débit atténuent ce point ; le correctif (vérification de l'email) nécessite une infrastructure d'envoi d'emails.
 - Les données supprimées peuvent persister dans le WAL et les sauvegardes jusqu'à leur expiration.
@@ -192,3 +195,6 @@ Un constat critique bloque la phase.
 - La liste des fournisseurs (`mock`, `openai`, `anthropic`) est une constante du code jusqu'à ce que la Phase 3 déplace les fournisseurs dans la configuration.
 - La config des agents passe par le même moteur de masquage heuristique : un secret dans un format inconnu peut donc quand même être stocké dans `config` et affiché à tous les lecteurs du tenant. Le JSON contenu dans une chaîne de la config qui répète une clé est toujours refusé, même quand la répétition est sans danger.
 - CORS n'est pas encore configuré (phase frontend), et la défense CSRF de `/auth/refresh` en dépend.
+- Un slot d'analytique peut fuir quand un worker plante, quand la libération échoue pendant une panne de Redis, ou quand une requête est annulée une deuxième fois pendant que son slot se règle. Un slot perdu reste occupé tant que le tenant continue d'envoyer des requêtes qui passent, et se libère en 60 s au plus une fois que le tenant s'arrête. Un sorted set d'id de requêtes supprimerait ce problème, si on l'observe un jour.
+- Le plafond de 8 par processus pour l'analytique est une constante choisie pour le pool par défaut de SQLAlchemy (5 + 10). Elle n'est pas lue depuis l'engine, et doit donc changer avec la taille du pool.
+- `by_provider` sur `/analytics/costs` n'a pas de plafond, et sa taille grandit avec le nombre de fournisseurs en texte libre que les utilisateurs du SDK envoient.

@@ -218,14 +218,20 @@ The runtime runs declarative workflows only. The v1 definition schema is validat
 
 ## 5. Analytics
 
-Aggregations are SQL over `executions` and `spans` through the tenant-scoped session. Definitions:
-- Success rate = COMPLETED / (COMPLETED + FAILED), over terminal executions only. `failure_rate` alerts use the same denominator.
-- Execution-level filters by provider/model mean "has at least one `llm_call` span with that provider/model" (`EXISTS` subquery). LLM metrics (tokens, latency per call, cost, error rate) filter spans directly.
+Aggregations are SQL over `executions` and `spans` through the tenant-scoped session, in `modules/analytics`. Every query also names the tenant in its conditions and joins, so RLS stays a second layer. The five routes are read only, for viewers and `read` keys; the fields are in [api-contract.md](api-contract.md#llm-monitoring-and-analytics). Definitions:
+- Success rate = COMPLETED / (COMPLETED + FAILED), over terminal executions only, and null when there are none. `failure_rate` alerts use the same denominator. Execution latency (average, percentiles, histogram) counts the same COMPLETED and FAILED executions, so the p95 of overview and of latency match.
+- Execution-level filters by provider/model mean "has at least one `llm_call` span with that provider/model" (`EXISTS` subquery). The executions list and analytics share this filter and the scope filters (tenant, agent, status, origin, window). LLM metrics (tokens, latency per call, cost per provider and model, error rate) filter spans directly. On the costs route, a provider or model filter also makes the total and the per agent cost sum the matching spans, so another provider's spend in the same execution is left out.
+- Span-level metrics reach spans through their execution, so the window and the execution filters apply to the parent execution's `created_at`.
 - The origin filter excludes `demo` by default, except in a demo tenant, where it defaults to `demo`.
-- Every cost sum is reported next to `unknown_cost_executions`, so unknown prices never show up as $0.
-- Time series use `date_trunc` buckets chosen from the range, and percentiles use `percentile_cont`.
+- Cost totals are reported next to `unknown_cost_executions`, and per model rows next to `unknown_cost_calls`, so unknown prices never show up as $0. Only `llm_call` spans carry cost.
+- Time series use `date_trunc` buckets in naive UTC, filled with zeros by `generate_series`: hour up to 2 days, day up to 90 days, week (starting on Monday) beyond, and at most 2000 buckets. Percentiles use `percentile_cont`.
 
-Guardrails on the shared database: a `statement_timeout` of 10 s for the app role (3 s via `SET LOCAL` on analytics routes), `idle_in_transaction_session_timeout`, a per-tenant concurrency limit on analytics (Redis), and span-level analytics ranges capped at 90 days until rollups exist.
+Guardrails on the shared database:
+- The app role has a `statement_timeout` of 10 s and an `idle_in_transaction_session_timeout` of 30 s. An analytics request runs in a single tenant transaction that first lowers `statement_timeout` to 3 s with `set_config(..., true)`, the function form of `SET LOCAL`. A cancelled statement (SQLSTATE 57014) answers 503 `analytics_timeout` with `Retry-After: 5`, and other database errors are not mapped.
+- Per tenant concurrency: a Lua script increments `ao:analytics:<tenant_id>` in Redis and refuses a fifth request in flight with 429 `analytics_busy` and `Retry-After: 1`. A refused request decrements at once and leaves the 60 s expiry alone; an accepted one refreshes it and decrements when it ends. Taking and releasing the slot run to completion even when the request is cancelled. When Redis is down, the request goes through uncounted and a warning is logged.
+- Per process cap: an `asyncio.Semaphore` of 8 that never waits, checked before the tenant slot, refuses with the same 429. Each analytics request holds a pooled connection, and SQLAlchemy's default pool gives 15 per process (5 + 10 overflow), so two tenants at their full 4 slots still leave 7 connections for ingestion and CRUD.
+- Windows are checked before any slot is taken: at most 366 days on overview and timeseries, at most 90 days on the span-level routes until rollups exist, and nothing before 2000-01-01.
+- Indexes: no migration was needed. Under the app role, EXPLAIN showed the execution queries on `executions_tenant_created`, `executions_tenant_agent_created` or `executions_tenant_status_created`, the span queries on `spans_tenant_llm_model_started` or `spans_tenant_execution_started`, and the agent joins on `agents_tenant_id_id`. A window that covers a large share of the table gets a sequential scan, as expected.
 
 ## 6. Evaluations
 

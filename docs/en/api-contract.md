@@ -125,14 +125,54 @@ A deadlock between two writers reruns the whole transaction, up to 3 attempts.
 | POST | /workflows/{id}/runs | member. Quota check, then 202 with the execution id (PENDING, enqueued after commit). |
 
 ### LLM monitoring and analytics
-All of these accept the common filters `from`, `to`, `agent_id`, `provider`, `model`, `status`, `origin`.
-| Method | Path | Returns |
-| - | - | - |
-| GET | /analytics/overview | totals, success rate (terminal only), avg/p95 latency, tokens, cost + `unknown_cost_executions`, most active agents, error distribution by `error_type` |
-| GET | /analytics/timeseries | executions, failures, cost, tokens per bucket |
-| GET | /analytics/costs | cost by agent / provider / model, unknown-price share |
-| GET | /analytics/latency | histogram and percentiles, overall and by span kind |
-| GET | /analytics/llm | per provider/model: calls, error rate, input/output/total tokens, latency, cost |
+| Method | Path | Access | Notes |
+| - | - | - | - |
+| GET | /analytics/overview | viewer / read | Execution level, window of at most 366 days. Totals, statuses, success rate, latency, tokens, cost, most active agents and errors by `error_type`. |
+| GET | /analytics/timeseries | viewer / read | Execution level, window of at most 366 days. Executions, failures, cost and tokens per bucket. Also takes `bucket`. |
+| GET | /analytics/costs | viewer / read | Span level, window of at most 90 days. Cost by agent, provider and model, and the share of unknown prices. |
+| GET | /analytics/latency | viewer / read | Span level, window of at most 90 days. Histogram and percentiles of executions, and percentiles per span kind. |
+| GET | /analytics/llm | viewer / read | Span level, window of at most 90 days. Per provider and model: calls, errors, tokens, latency and cost. |
+
+Every route takes the filters `from`, `to`, `agent_id`, `provider`, `model`, `status` and `origin`. Unknown parameters and invalid values get 422, and the error never echoes the value.
+- `from` and `to` apply to the execution's `created_at`, with `from` included and `to` excluded. Without `to` the window ends now, and without `from` it starts 7 days before `to`, so a `from` in the future with no `to` gets 422. `to` must be after `from`, neither may be before `2000-01-01T00:00:00Z`, and the window is capped at 366 days on overview and timeseries and at 90 days on costs, latency and llm. These checks run before a concurrency slot is taken.
+- `provider` follows the agent rule (stripped, lowercased, `^[a-z0-9][a-z0-9._-]{0,63}$`) and `model` is 1 to 128 printable characters. `status` is one of the five execution statuses, and `origin` is `sdk`, `runtime` or `demo`.
+- Without `origin`, a normal tenant sees everything except `demo`, and a demo tenant sees only `demo`. An explicit `origin` replaces that default.
+- At execution level, `provider` and `model` keep the executions that have at least one matching `llm_call` span. Span level numbers read spans through their execution, so the window and the execution filters apply to the parent execution, and with `provider` or `model` only the matching `llm_call` spans remain.
+- Another tenant's `agent_id` gives empty results with 200, never 404.
+
+Responses are wrapped in `{"data": ...}`. Money is a string with 6 decimals, `"0.000000"` when there is none. Averages and percentiles are floats in milliseconds, null when no row qualifies. Rates are floats from 0 to 1, and counts and tokens are integers.
+
+`/analytics/overview` returns:
+- `executions`, and `by_status` with a count for each of `PENDING`, `RUNNING`, `COMPLETED`, `FAILED` and `CANCELLED`.
+- `success_rate`: COMPLETED / (COMPLETED + FAILED), null when there are neither.
+- `avg_duration_ms` and `p95_duration_ms`, over the COMPLETED and FAILED executions that have a duration.
+- `input_tokens`, `output_tokens`, `total_tokens`, `cost_usd` (the sum of the executions' known costs) and `unknown_cost_executions` (executions with `cost_complete = false`).
+- `top_agents`: at most 5 `{agent_id, name, executions}`, most executions first, then by `agent_id`.
+- `errors`: at most 10 `{error_type, count}` over FAILED executions, most frequent first, then by `error_type`.
+
+`/analytics/timeseries` returns a list of `{bucket_start, executions, failed, cost_usd, unknown_cost_executions, total_tokens}`, oldest first.
+- `bucket` is `hour`, `day` or `week`. The default is `hour` for a window of at most 2 days, `day` up to 90 days and `week` beyond.
+- Buckets are cut in UTC, so a daylight saving change never shifts them, and a week starts on Monday. The buckets at both ends stay in the list even when the window covers only part of them, and a bucket with no execution comes back with zeros.
+- A window that holds more than 2000 buckets gets 422.
+
+`/analytics/costs` returns:
+- `cost_usd` and `unknown_cost_executions`.
+- `by_agent`: at most 50 `{agent_id, name, cost_usd, executions}`.
+- `by_provider`: one `{provider, cost_usd, calls}` per provider, with no cap.
+- `by_model`: at most 50 `{provider, model, cost_usd, calls, unknown_cost_calls}`. `unknown_cost_calls` counts the spans with no cost, including `llm_call` spans that have only started.
+- `unknown_price_share`: `llm_call` spans with `cost_source = unknown_model` divided by the spans that have a `cost_source`, null when there are none.
+- The three lists are sorted by cost, highest first, then by their keys (`by_model` puts the most calls first, before its keys). Only `llm_call` spans carry cost, so a cost on another span kind never counts.
+- Without `provider` and `model`, `cost_usd` and `by_agent` sum the executions' costs. With either filter, they sum the cost of the matching `llm_call` spans only, like `by_provider` and `by_model`, and `by_agent[].executions` counts the executions that have a matching span. Overview and timeseries stay at execution level, so with the same filter their cost also includes what other providers cost in those executions, and it can be higher than the costs route's.
+
+`/analytics/latency` returns:
+- `executions`: a `histogram` list of `{le, count}` and `p50`, `p90`, `p95` and `p99`, over the COMPLETED and FAILED executions that have a duration, the same set as overview's `p95_duration_ms`. `le` takes the values 100, 250, 500, 1000, 2500, 5000, 10000, 30000, 60000 and 300000, then null for anything above 300000. Each count covers the band from the previous bound (excluded) to `le` (included), so the counts are not cumulative. A `status` filter of `PENDING`, `RUNNING` or `CANCELLED` gives all counts at zero and null percentiles.
+- `by_span_kind`: one `{kind, count, p50, p95, p99}` per span kind, over spans that have a duration, sorted by kind. With `provider` or `model`, only `llm_call` remains.
+
+`/analytics/llm` returns at most 100 `{provider, model, calls, errors, error_rate, input_tokens, output_tokens, total_tokens, avg_latency_ms, p95_latency_ms, cost_usd, unknown_cost_calls}` over `llm_call` spans, most calls first, then by provider and model. `errors` counts spans with status `error`, `error_rate` is `errors / calls`, and `total_tokens` is input plus output.
+
+Analytics has two error codes of its own:
+- 503 `analytics_timeout` with `Retry-After: 5`, when a query runs past 3 s.
+- 429 `analytics_busy` with `Retry-After: 1`, when 4 analytics requests of the tenant are already in flight, or 8 in the same API process. When Redis is down the tenant limit lets requests through, and the process limit still applies.
 
 ### Model prices
 | Method | Path | Access | Notes |

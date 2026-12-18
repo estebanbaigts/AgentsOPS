@@ -125,14 +125,54 @@ Un deadlock entre deux écrivains relance toute la transaction, jusqu'à 3 tenta
 | POST | /workflows/{id}/runs | member. Vérification du quota, puis 202 avec l'id de l'exécution (PENDING, mise en file après le commit). |
 
 ### Monitoring LLM et analytics
-Tous ces endpoints acceptent les filtres communs `from`, `to`, `agent_id`, `provider`, `model`, `status`, `origin`.
-| Méthode | Chemin | Renvoie |
-| - | - | - |
-| GET | /analytics/overview | totaux, taux de succès (exécutions terminées uniquement), latence moyenne/p95, tokens, coût + `unknown_cost_executions`, agents les plus actifs, répartition des erreurs par `error_type` |
-| GET | /analytics/timeseries | exécutions, échecs, coût, tokens par intervalle |
-| GET | /analytics/costs | coût par agent / provider / modèle, part au prix inconnu |
-| GET | /analytics/latency | histogramme et percentiles, global et par kind de span |
-| GET | /analytics/llm | par provider/modèle : appels, taux d'erreur, tokens en entrée/sortie/total, latence, coût |
+| Méthode | Chemin | Accès | Notes |
+| - | - | - | - |
+| GET | /analytics/overview | viewer / read | Niveau exécution, fenêtre de 366 jours au plus. Totaux, statuts, taux de succès, latence, tokens, coût, agents les plus actifs et erreurs par `error_type`. |
+| GET | /analytics/timeseries | viewer / read | Niveau exécution, fenêtre de 366 jours au plus. Exécutions, échecs, coût et tokens par intervalle. Accepte aussi `bucket`. |
+| GET | /analytics/costs | viewer / read | Niveau span, fenêtre de 90 jours au plus. Coût par agent, provider et modèle, et part des prix inconnus. |
+| GET | /analytics/latency | viewer / read | Niveau span, fenêtre de 90 jours au plus. Histogramme et percentiles des exécutions, et percentiles par kind de span. |
+| GET | /analytics/llm | viewer / read | Niveau span, fenêtre de 90 jours au plus. Par provider et modèle : appels, erreurs, tokens, latence et coût. |
+
+Toutes les routes acceptent les filtres `from`, `to`, `agent_id`, `provider`, `model`, `status` et `origin`. Les paramètres inconnus et les valeurs invalides reçoivent un 422, et l'erreur ne reprend jamais la valeur.
+- `from` et `to` portent sur le `created_at` de l'exécution, `from` inclus et `to` exclu. Sans `to`, la fenêtre se termine maintenant, et sans `from` elle commence 7 jours avant `to`, si bien qu'un `from` dans le futur sans `to` reçoit un 422. `to` doit être après `from`, aucun des deux ne peut précéder `2000-01-01T00:00:00Z`, et la fenêtre est plafonnée à 366 jours sur overview et timeseries, et à 90 jours sur costs, latency et llm. Ces vérifications passent avant la prise d'un slot de concurrence.
+- `provider` suit la règle des agents (nettoyé des espaces, mis en minuscules, `^[a-z0-9][a-z0-9._-]{0,63}$`) et `model` fait de 1 à 128 caractères imprimables. `status` est l'un des cinq statuts d'exécution, et `origin` vaut `sdk`, `runtime` ou `demo`.
+- Sans `origin`, un tenant normal voit tout sauf `demo`, et un tenant de démo ne voit que `demo`. Un `origin` explicite remplace ce comportement par défaut.
+- Au niveau exécution, `provider` et `model` gardent les exécutions qui ont au moins un span `llm_call` correspondant. Les chiffres au niveau span lisent les spans à travers leur exécution : la fenêtre et les filtres d'exécution s'appliquent donc à l'exécution parente, et avec `provider` ou `model` il ne reste que les spans `llm_call` correspondants.
+- Un `agent_id` d'un autre tenant donne des résultats vides avec un 200, jamais un 404.
+
+Les réponses sont enveloppées dans `{"data": ...}`. Les montants sont des chaînes à 6 décimales, `"0.000000"` quand il n'y a rien. Les moyennes et les percentiles sont des flottants en millisecondes, null quand aucune ligne ne s'y prête. Les taux sont des flottants de 0 à 1, et les compteurs et les tokens sont des entiers.
+
+`/analytics/overview` renvoie :
+- `executions`, et `by_status` avec un compteur pour chacun de `PENDING`, `RUNNING`, `COMPLETED`, `FAILED` et `CANCELLED`.
+- `success_rate` : COMPLETED / (COMPLETED + FAILED), null quand il n'y a ni l'un ni l'autre.
+- `avg_duration_ms` et `p95_duration_ms`, sur les exécutions COMPLETED et FAILED qui ont une durée.
+- `input_tokens`, `output_tokens`, `total_tokens`, `cost_usd` (la somme des coûts connus des exécutions) et `unknown_cost_executions` (les exécutions avec `cost_complete = false`).
+- `top_agents` : 5 `{agent_id, name, executions}` au plus, par nombre d'exécutions décroissant, puis par `agent_id`.
+- `errors` : 10 `{error_type, count}` au plus sur les exécutions FAILED, du plus fréquent au moins fréquent, puis par `error_type`.
+
+`/analytics/timeseries` renvoie une liste de `{bucket_start, executions, failed, cost_usd, unknown_cost_executions, total_tokens}`, du plus ancien au plus récent.
+- `bucket` vaut `hour`, `day` ou `week`. Par défaut, c'est `hour` pour une fenêtre de 2 jours au plus, `day` jusqu'à 90 jours et `week` au delà.
+- Les intervalles sont découpés en UTC, donc un changement d'heure ne les décale jamais, et une semaine commence le lundi. Les intervalles aux deux bouts restent dans la liste même quand la fenêtre n'en couvre qu'une partie, et un intervalle sans exécution revient avec des zéros.
+- Une fenêtre qui contient plus de 2000 intervalles reçoit un 422.
+
+`/analytics/costs` renvoie :
+- `cost_usd` et `unknown_cost_executions`.
+- `by_agent` : 50 `{agent_id, name, cost_usd, executions}` au plus.
+- `by_provider` : un `{provider, cost_usd, calls}` par provider, sans plafond.
+- `by_model` : 50 `{provider, model, cost_usd, calls, unknown_cost_calls}` au plus. `unknown_cost_calls` compte les spans sans coût, y compris les spans `llm_call` qui ont seulement démarré.
+- `unknown_price_share` : les spans `llm_call` avec `cost_source = unknown_model` divisés par les spans qui ont un `cost_source`, null quand il n'y en a aucun.
+- Les trois listes sont triées par coût décroissant, puis par leurs clés (`by_model` par nombre d'appels décroissant, avant ses clés). Seuls les spans `llm_call` portent un coût, donc un coût sur un autre kind de span ne compte jamais.
+- Sans `provider` ni `model`, `cost_usd` et `by_agent` additionnent les coûts des exécutions. Avec l'un des deux filtres, ils n'additionnent que le coût des spans `llm_call` correspondants, comme `by_provider` et `by_model`, et `by_agent[].executions` compte les exécutions qui ont un span correspondant. Overview et timeseries restent au niveau exécution : avec le même filtre, leur coût inclut aussi ce que les autres providers ont coûté dans ces exécutions, et il peut dépasser celui de la route costs.
+
+`/analytics/latency` renvoie :
+- `executions` : une liste `histogram` de `{le, count}` et `p50`, `p90`, `p95` et `p99`, sur les exécutions COMPLETED et FAILED qui ont une durée, le même ensemble que le `p95_duration_ms` d'overview. `le` prend les valeurs 100, 250, 500, 1000, 2500, 5000, 10000, 30000, 60000 et 300000, puis null pour tout ce qui dépasse 300000. Chaque compteur couvre la tranche qui va de la borne précédente (exclue) à `le` (inclus) : les compteurs ne sont donc pas cumulés. Un filtre `status` à `PENDING`, `RUNNING` ou `CANCELLED` donne tous les compteurs à zéro et des percentiles null.
+- `by_span_kind` : un `{kind, count, p50, p95, p99}` par kind de span, sur les spans qui ont une durée, trié par kind. Avec `provider` ou `model`, il ne reste que `llm_call`.
+
+`/analytics/llm` renvoie au plus 100 `{provider, model, calls, errors, error_rate, input_tokens, output_tokens, total_tokens, avg_latency_ms, p95_latency_ms, cost_usd, unknown_cost_calls}` sur les spans `llm_call`, par nombre d'appels décroissant, puis par provider et modèle. `errors` compte les spans au statut `error`, `error_rate` vaut `errors / calls`, et `total_tokens` est la somme des tokens en entrée et en sortie.
+
+Les analytics ont deux codes d'erreur propres :
+- 503 `analytics_timeout` avec `Retry-After: 5`, quand une requête dépasse 3 s.
+- 429 `analytics_busy` avec `Retry-After: 1`, quand 4 requêtes analytics du tenant sont déjà en cours, ou 8 dans le même processus d'API. Quand Redis est en panne, la limite par tenant laisse passer les requêtes, et la limite par processus s'applique toujours.
 
 ### Prix des modèles
 | Méthode | Chemin | Accès | Notes |
