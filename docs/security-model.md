@@ -97,6 +97,19 @@ La `config` d'un agent est stockée en jsonb brut et affichée à tous les lecte
 ### Chiffrement en transit
 Caddy termine TLS, avec des certificats automatiques en production et sa CA interne en local. Le SDK refuse le HTTP en clair, sauf vers des hôtes loopback. Le trafic Postgres et Redis reste sur le réseau Docker interne, et `sslmode=verify-full` est pris en charge pour les bases managées.
 
+### Fournisseurs LLM
+La couche des fournisseurs (`modules/llm`, voir [architecture.md](architecture.md#fournisseurs-llm)) détient les clés de fournisseur du serveur et envoie les prompts des tenants hors du réseau. Ses contrôles :
+- Les identifiants et les URL de base restent côté serveur. Ils viennent des paramètres `AGENTOPS_*`, jamais d'un tenant. Les entrées du tenant (modèle, prompts, `max_tokens`, `temperature`) n'atteignent que le corps JSON, jamais l'URL ni les en-têtes.
+- Une étape nomme un fournisseur, et `resolve` vérifie les `allowed_providers` du tenant avant la configuration du serveur. Le tenant reçoit un 422 `provider_not_allowed` avant de pouvoir apprendre qu'une clé manque (`provider_not_configured`).
+- Les clés sont des `SecretStr` et doivent être en ASCII imprimable sans espace. Un saut de ligne final venu d'un fichier de secret ou un guillemet typographique venu d'un copier-coller bloque le démarrage, et l'erreur ne nomme que le champ.
+- Les URL de base doivent être des URL https absolues en ASCII imprimable, sans espace, identifiants, query ni fragment, avec un port valide. La valeur est lue à la fois par `urlsplit` et par `httpx.URL`, et les deux hôtes doivent concorder (un hôte punycode est comparé sous sa forme ASCII) : une URL que httpx refuserait échoue donc au démarrage. Le http en clair n'est accepté que pour `localhost`, `127.0.0.1` et `::1`, et jamais en production. Les erreurs nomment le paramètre, jamais sa valeur.
+- Le client httpx ne suit aucune redirection, donc un 3xx devient une `ProviderError`. Il ignore les proxys et les autres réglages venus de l'environnement (`trust_env=False`) et vérifie les certificats TLS.
+- Timeouts : 5 s pour se connecter, et une échéance totale de `timeout_s` (1 à 300 s) autour de tout l'appel avec `asyncio.timeout`, pour qu'un serveur qui envoie son corps au compte-gouttes ne puisse pas retenir l'appel au delà. Un client garde au plus 50 connexions, dont 10 maintenues au repos.
+- Plafond du corps : une réponse ne peut pas dépasser 4 MiB. La taille est vérifiée sur `Content-Length` puis de nouveau pendant la lecture du flux. Les requêtes demandent `Accept-Encoding: identity`. Un corps de succès compressé est refusé avant d'être lu, et un statut d'erreur compressé est traduit à partir de son seul statut, donc une bombe gzip ne peut pas se déployer en mémoire.
+- Les réponses sont validées : les nombres de tokens sont des entiers stricts de 0 à 100000000 (`"7"` est refusé), `model` compte 1 à 128 caractères imprimables et `finish_reason` 64 au plus. Toute violation devient une `ProviderError`.
+- Les clés ne sont jamais journalisées. Les erreurs portent des messages fixes et sont levées `from None` : ni la clé, ni l'URL, ni le corps brut n'atteignent un message ou une chaîne d'exceptions affichée. Un code d'erreur du fournisseur n'est gardé que s'il compte 1 à 64 lettres minuscules ou underscores. Les loggers httpx et httpcore restent au niveau WARNING, puisqu'ils écrivent les URL complètes. Les prompts et le texte des réponses n'apparaissent pas dans les reprs.
+- Une entrée malformée ne s'échappe jamais sous forme d'exception brute : une date `Retry-After` qui déborde, un corps d'erreur JSON très imbriqué et un appel sur un client fermé deviennent tous des erreurs typées, et un prompt qui ne peut pas s'encoder en UTF-8 est refusé avant qu'un fournisseur ne s'exécute.
+
 ### Protection contre les abus
 - La limitation de débit utilise une fenêtre glissante dans Redis, appliquée par un seul script Lua atomique. Les deux lignes de l'analytique font exception : elles comptent les requêtes en cours, et non les requêtes par fenêtre. Les réponses 429 portent `Retry-After`. Les compartiments :
 
@@ -163,7 +176,7 @@ Chaque phase a un document de revue dans `docs/reviews/`. Il couvre les jalons a
 2. Introduction des clés d'API (Phase 2)
 3. Persistance des traces d'exécution : masquage et chiffrement (Phase 2)
 4. Activation du multi-tenant : RLS et tests d'isolation (Phase 2)
-5. Intégrations LLM externes (Phase 3)
+5. Intégrations LLM externes (Phase 3), revues en plusieurs parties à mesure qu'arrivent les étapes qui appellent les fournisseurs : voir [reviews/phase-3-security-review.md](reviews/phase-3-security-review.md)
 6. Déploiement en production (Phase 7), avec un scan de base OWASP ZAP contre la stack en fonctionnement
 
 Un constat critique bloque la phase.
@@ -192,7 +205,10 @@ Un constat critique bloque la phase.
 - Les paramètres exigent `AGENTOPS_MASTER_KEY` et `AGENTOPS_MASTER_KEY_ID`, mais aucune application déployée ne les définit encore : les tests génèrent les leurs, et le `.env` de dev ne contient que les mots de passe de la base et de Redis.
 - Les coûts calculés sont des estimations à partir des prix catalogue : ceux d'Anthropic au 2026-11-03 et ceux d'OpenAI au 2026-12-08. Les remises du mode batch et du cache de prompts ne sont pas appliquées. Les tarifs pour les longs contextes manquent aussi, car le seed contient le tarif de base (Haiku 5.5 jusqu'à 100K tokens de prompt, GPT-5.5 et GPT-5.4 sous 272K) : les longs prompts sont donc sous-évalués.
 - Un changement de prix demande un nouveau fichier de seed et une nouvelle migration. Les spans datés d'avant le premier `effective_from` d'un modèle ne sont pas valorisés, donc un historique chargé après coup reçoit `unknown_model`, ou `client_reported` quand le client a envoyé un coût.
-- La liste des fournisseurs (`mock`, `openai`, `anthropic`) est une constante du code jusqu'à ce que la Phase 3 déplace les fournisseurs dans la configuration.
+- Les URL de base et les clés des fournisseurs viennent de la configuration, mais le vocabulaire de `allowed_providers` (`mock`, `openai`, `anthropic`) reste une constante du code. Un tenant autorise donc le fournisseur compatible OpenAI sous le nom `openai`, quel que soit son nom de système, et le serveur détient au plus un endpoint compatible OpenAI.
+- Celui qui fixe la configuration choisit où partent les prompts. Les vérifications des URL de base arrêtent les valeurs malformées et le http en clair hors du développement local, mais il n'existe pas de liste d'hôtes de fournisseurs autorisés, puisque les tenants ne peuvent pas les définir.
+- Un gestionnaire d'erreurs qui enregistre les variables locales des frames ou le contexte des exceptions (une option « include locals » à la Sentry) pourrait exposer les en-têtes de la requête, clé du fournisseur comprise. Rien de tel n'est configuré.
+- La couche des fournisseurs n'est testée qu'avec des transports httpx simulés, jamais contre les vrais endpoints d'OpenAI ou d'Anthropic. Les limites de connexions et le timeout de connexion de 5 s n'ont pas de test.
 - La config des agents passe par le même moteur de masquage heuristique : un secret dans un format inconnu peut donc quand même être stocké dans `config` et affiché à tous les lecteurs du tenant. Le JSON contenu dans une chaîne de la config qui répète une clé est toujours refusé, même quand la répétition est sans danger.
 - CORS n'est pas encore configuré (phase frontend), et la défense CSRF de `/auth/refresh` en dépend.
 - Un slot d'analytique peut fuir quand un worker plante, quand la libération échoue pendant une panne de Redis, ou quand une requête est annulée une deuxième fois pendant que son slot se règle. Un slot perdu reste occupé tant que le tenant continue d'envoyer des requêtes qui passent, et se libère en 60 s au plus une fois que le tenant s'arrête. Un sorted set d'id de requêtes supprimerait ce problème, si on l'observe un jour.

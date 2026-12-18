@@ -208,10 +208,53 @@ The runtime runs declarative workflows only. The v1 definition schema is validat
 
 ## 4. LLM monitoring and cost
 
-- The `LLMProvider` protocol is `async complete(request) -> LLMResponse`, with normalised usage (`input_tokens`, `output_tokens`), latency and typed errors (`RateLimited`, `Timeout`, `ProviderError`, `InvalidRequest`).
-- Implementations: `OpenAICompatibleProvider` (chat completions API; reports `gen_ai.system` from `AGENTOPS_OPENAI_COMPAT_SYSTEM`, default `openai`), `AnthropicProvider` (Messages API) and `MockProvider` (deterministic from a seed; used in tests and the demo).
-- Base URLs and credentials come only from server configuration (environment / secret store). Tenants reference providers by name. `tenants.allowed_providers` defaults to `{mock}`, and enabling an external provider is an audited owner action.
-- Provider vocabulary: there is one canonical value, equal to `gen_ai.system` (`openai`, `anthropic`, `mock`, or the free text an SDK user reports). Agents, spans and prices all use it.
+### LLM providers
+
+`modules/llm` puts every provider behind one protocol (Phase 3 step 3). Nothing calls it yet: the runtime and the `llm_judge` evaluator will, in later steps.
+
+- The `LLMProvider` protocol has a read only `name`, the canonical `gen_ai.system` value, and `async complete(request: LLMRequest) -> LLMResponse`.
+- `LLMRequest`: `model` (1 to 128 printable characters), an optional `system` prompt, `messages` (1 to 100, role `user` or `assistant`), `max_tokens` (1 to 32768, default 1024), an optional `temperature` (0 to 2) and `timeout_s` (1 to 300, default 30). Prompts must encode as UTF-8, so a lone surrogate is refused before any provider runs.
+- `LLMResponse`: `provider`, `model` (1 to 128 printable characters), `text`, `input_tokens` and `output_tokens` (strict integers from 0 to 100000000), `latency_ms` (0 to 2^31 - 1) and `finish_reason` (at most 64 printable characters, or null).
+- The three models are frozen and refuse unknown fields. Prompts and response text are left out of their reprs, so a logged request never carries them.
+
+Errors carry a `kind`, which the runtime retry policy reads (the `on` list of a step), and a fixed generic message:
+
+| Kind | Error | Raised for |
+| - | - | - |
+| `rate_limited` | `RateLimited` | HTTP 429. `retry_after_s` comes from `Retry-After`, in seconds or as an HTTP date, capped at 300 s, and is null when the header is missing or unreadable. |
+| `timeout` | `Timeout` | HTTP 408 and 504, an httpx timeout, or the request's total deadline (`timeout_s`). |
+| `invalid_request` | `InvalidRequest` | HTTP 400, 404, 413 and 422, and an unknown mock model. |
+| `provider_error` | `ProviderError` | Any other status outside 2xx (401, 403, 3xx since redirects are not followed, 5xx, 529), a transport error, a body over 4 MiB, a compressed success body, a response that fails validation, and a call on a closed client. |
+
+An error's `code` keeps the provider's `error.type` (or `error.code`) only when it is 1 to 64 lowercase letters or underscores, so no key or URL fits in it. Otherwise it is null.
+
+Implementations:
+- `MockProvider(seed)` does no I/O and never sleeps. It knows `mock-small` and `mock-large`, and any other model gets `InvalidRequest`. Text, token counts and a latency between 20 and 499 ms come from a SHA-256 of the seed and the request, so the same request always gives the same answer. A marker in a prompt raises the matching error: `[mock:rate_limited]` (with `retry_after_s` null, so tests never wait), `[mock:timeout]`, `[mock:provider_error]` and `[mock:invalid_request]`. The model is checked before the markers. The output stops at `max_tokens`, with `finish_reason` `length` when cut and `stop` otherwise.
+- `OpenAICompatibleProvider` posts to `{base_url}/chat/completions` with `Authorization: Bearer`. The system prompt goes first as a `system` message. Its `name` is `AGENTOPS_OPENAI_COMPAT_SYSTEM`. The body carries `max_tokens`; newer OpenAI models expect `max_completion_tokens`, which the runtime step will check.
+- `AnthropicProvider` posts to `{base_url}/v1/messages` with `x-api-key` and `anthropic-version: 2023-06-01`. The system prompt is the top level `system` field, the text joins the `text` blocks, and `finish_reason` is `stop_reason`.
+- Each HTTP provider has its own httpx client, with no redirects, no proxy from the environment, TLS verification and a 4 MiB body cap. [security-model.md](security-model.md#llm-providers) lists these controls.
+
+Configuration (server side only; a provider is configured when its key is set):
+
+| Variable | Default | Meaning |
+| - | - | - |
+| `AGENTOPS_OPENAI_COMPAT_BASE_URL` | `https://api.openai.com/v1` | Base URL of the OpenAI compatible endpoint. |
+| `AGENTOPS_OPENAI_COMPAT_API_KEY` | unset | Its key: printable ASCII without whitespace. |
+| `AGENTOPS_OPENAI_COMPAT_SYSTEM` | `openai` | Its registry name and `gen_ai.system`. Must match `^[a-z0-9][a-z0-9._-]{0,63}$`; `mock` and `anthropic` are refused, so it cannot replace another provider. |
+| `AGENTOPS_ANTHROPIC_BASE_URL` | `https://api.anthropic.com` | Base URL of the Anthropic API. |
+| `AGENTOPS_ANTHROPIC_API_KEY` | unset | Its key: printable ASCII without whitespace. |
+| `AGENTOPS_LLM_MOCK_SEED` | `42` | Seed of `MockProvider`. |
+
+Registry and resolution:
+- The app lifespan calls `build_registry(settings)` at startup and stores the result on `app.state.llm_providers`. The registry always holds `mock`, holds the OpenAI compatible provider under its system name when its key is set, and holds `anthropic` when that key is set. At shutdown, `close_registry` closes the HTTP clients before Redis and the database. Each startup builds fresh clients, because a closed httpx client cannot be reopened.
+- `resolve(registry, tenant_allowed_providers, name)` checks the tenant allowlist first, so a tenant cannot probe which keys the server holds. A step can name the OpenAI compatible provider by its system name (for example `groq`) or as `openai`, and both go through the allowlist entry `openai`. Any other name is checked as is. A name the allowlist lacks gets 422 `provider_not_allowed`. An unknown custom name such as `azure` can never be allowed, so it gets that code too.
+- An allowed name with no configured provider gets 422 `provider_not_configured`. Both errors are validation errors, not `LLMError`, so the retry policy never sees them.
+
+Tenants and vocabulary:
+- Base URLs and credentials come only from server configuration (environment / secret store). Tenants reference providers by name. `tenants.allowed_providers` defaults to `{mock}`, and enabling an external provider is an audited owner action. Its vocabulary (`mock`, `openai`, `anthropic`) is still a code constant.
+- Provider vocabulary: there is one canonical value, equal to `gen_ai.system` (`openai`, `anthropic`, `mock`, the configured OpenAI compatible system name, or the free text an SDK user reports). Agents, spans and prices all use it.
+
+### Cost
 - Cost is computed server-side at ingestion from the versioned `model_prices` table, with the price in effect on the span's date (its end, else its start, in UTC). The lookup tries an exact `(provider, model)` match first. Otherwise a price row whose model is a prefix of the span's model applies only when the rest of the name is a dated or alias suffix: `-20240806`, `-2024-08-06`, `-latest`, or the same after `@`. Anything else is an unknown model.
 - The design first said "longest prefix wins". A bare prefix rule would price `gpt-4o-mini` at the `gpt-4o` rate, or a new `claude-opus-5-6` at the `claude-opus-5` rate, though they are different models with different prices. With the suffix required, at most one prefix can match a given name, so the longest prefix rule never changes the result.
 - A computed price always wins, and the client's `usage.cost_usd` is then ignored. The client cost is kept only when no price applies (`cost_source = client_reported`); otherwise `cost_source = unknown_model` and `cost_usd = NULL`. Prices are seed data with an `effective_from` date and a source note, never constants in code, and the UI labels all costs as *estimated*. The full rules are in [database-schema.md](database-schema.md#cost-semantics).

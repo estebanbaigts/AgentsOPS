@@ -97,6 +97,19 @@ An agent's `config` is stored as plain jsonb and shown to every reader of the te
 ### Encryption in transit
 Caddy terminates TLS, with automatic certificates in production and its internal CA locally. The SDK refuses plain HTTP except to loopback hosts. Postgres and Redis traffic stays on the internal Docker network, and `sslmode=verify-full` is supported for managed databases.
 
+### LLM providers
+The provider layer (`modules/llm`, see [architecture.md](architecture.md#llm-providers)) holds the server's provider keys and sends tenant prompts outside the network. Its controls:
+- Credentials and base URLs are server side only. They come from the `AGENTOPS_*` settings, never from a tenant. Tenant input (model, prompts, `max_tokens`, `temperature`) reaches the JSON body only, never the URL or the headers.
+- A step names a provider, and `resolve` checks the tenant's `allowed_providers` before the server configuration. The tenant gets 422 `provider_not_allowed` before it could learn that a key is missing (`provider_not_configured`).
+- Keys are `SecretStr` and must be printable ASCII without whitespace. A trailing newline from a secret file or a smart quote from a copy and paste stops startup, and the error names the field only.
+- Base URLs must be absolute https URLs of printable ASCII, with no spaces, credentials, query or fragment, and a valid port. The value is parsed with both `urlsplit` and `httpx.URL`, and the two hosts must agree (a punycode host is compared in its ASCII form), so a URL that httpx would refuse fails at startup. Plain http is accepted only for `localhost`, `127.0.0.1` and `::1`, and never in production. Errors name the setting, never the value.
+- The httpx client follows no redirects, so a 3xx is a `ProviderError`. It ignores proxies and other settings from the environment (`trust_env=False`) and verifies TLS certificates.
+- Timeouts: 5 s to connect, and a total deadline of `timeout_s` (1 to 300 s) around the whole call with `asyncio.timeout`, so a server that trickles its body cannot hold the call past it. A client keeps at most 50 connections, 10 of them alive when idle.
+- Body cap: a response may not exceed 4 MiB, checked on `Content-Length` and again while the body streams. Requests ask for `Accept-Encoding: identity`. A compressed success body is refused before it is read, and a compressed error status is mapped from its status alone, so a gzip bomb cannot expand in memory.
+- Responses are validated: token counts are strict integers from 0 to 100000000 (`"7"` is refused), `model` is 1 to 128 printable characters and `finish_reason` at most 64. Any violation becomes `ProviderError`.
+- Keys are never logged. Errors carry fixed messages and are raised `from None`, so neither the key, the URL nor the raw body reaches a message or a displayed exception chain. A provider error code is kept only when it is 1 to 64 lowercase letters or underscores. The httpx and httpcore loggers stay at WARNING, since they write full URLs. Prompts and response text are left out of reprs.
+- Malformed input never escapes as a raw exception: an overflowing `Retry-After` date, a deeply nested JSON error body and a call on a closed client all become typed errors, and a prompt that cannot encode as UTF-8 gets refused before any provider runs.
+
 ### Abuse protection
 - Rate limiting uses a sliding window in Redis, applied by one atomic Lua script. The two analytics rows are different: they count requests in flight instead of requests per window. 429 responses carry `Retry-After`. The buckets:
 
@@ -163,7 +176,7 @@ Each phase has one review document in `docs/reviews/`. It covers the gates reach
 2. API keys introduced (Phase 2)
 3. Execution traces persisted: redaction and encryption (Phase 2)
 4. Multi-tenancy enabled: RLS and isolation tests (Phase 2)
-5. External LLM integrations (Phase 3)
+5. External LLM integrations (Phase 3), reviewed in parts as the steps that call providers land: see [reviews/phase-3-security-review.md](reviews/phase-3-security-review.md)
 6. Production deployment (Phase 7), including an OWASP ZAP baseline scan against the running stack
 
 A critical finding blocks the phase.
@@ -192,7 +205,10 @@ A critical finding blocks the phase.
 - The settings require `AGENTOPS_MASTER_KEY` and `AGENTOPS_MASTER_KEY_ID`, but no deployed app sets them yet: the tests generate their own, and the dev `.env` holds only the database and Redis passwords.
 - Computed costs are estimates from list prices: Anthropic prices as of 2026-11-03 and OpenAI prices as of 2026-12-08. Batch and prompt caching discounts are not applied. Long context rates are missing too, since the seed holds the base rate (Haiku 5.5 up to 100K prompt tokens, GPT-5.5 and GPT-5.4 under 272K), so long prompts are under-priced.
 - A price change needs a new seed file and a new migration. Spans dated before a model's first `effective_from` are not priced, so backfilled history gets `unknown_model`, or `client_reported` when the client sent a cost.
-- The provider list (`mock`, `openai`, `anthropic`) is a code constant until Phase 3 moves providers to configuration.
+- Provider base URLs and keys come from configuration, but the vocabulary of `allowed_providers` (`mock`, `openai`, `anthropic`) is still a code constant. A tenant therefore allows the OpenAI compatible provider as `openai` whatever its system name, and the server holds one OpenAI compatible endpoint at most.
+- Whoever sets the configuration chooses where prompts go. The base URL checks stop malformed values and plain http outside local development, but there is no allowlist of provider hosts, since tenants cannot set them.
+- An error handler that records frame locals or exception context (a Sentry style "include locals" option) could expose the request headers, provider key included. Nothing of the kind is configured.
+- The provider layer is tested against httpx mock transports only, never against the real OpenAI or Anthropic endpoints. The connection limits and the 5 s connect timeout have no test.
 - Agent config is checked by the same heuristic redaction engine, so a secret in an unknown format can still be stored in `config` and shown to every reader of the tenant. JSON inside a config string that repeats a key is always rejected, even when the repeat is harmless.
 - CORS is not configured yet (frontend phase), and the CSRF defence of `/auth/refresh` relies on it.
 - An analytics slot can leak when a worker crashes, when the release fails during a Redis outage, or when a request is cancelled a second time while its slot is being settled. A leaked slot stays taken while the tenant keeps getting requests through, and frees within 60 s once the tenant stops. A sorted set of request ids would remove this if it is ever seen.

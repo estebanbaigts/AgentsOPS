@@ -208,10 +208,53 @@ Le moteur d'exécution n'exécute que des workflows déclaratifs. Le schéma de 
 
 ## 4. Suivi des LLM et des coûts
 
-- Le protocole `LLMProvider` est `async complete(request) -> LLMResponse`, avec un usage normalisé (`input_tokens`, `output_tokens`), la latence et des erreurs typées (`RateLimited`, `Timeout`, `ProviderError`, `InvalidRequest`).
-- Implémentations : `OpenAICompatibleProvider` (API chat completions ; renseigne `gen_ai.system` à partir de `AGENTOPS_OPENAI_COMPAT_SYSTEM`, `openai` par défaut), `AnthropicProvider` (Messages API) et `MockProvider` (déterministe à partir d'une graine ; utilisé dans les tests et la démo).
-- Les URL de base et les identifiants viennent uniquement de la configuration du serveur (environnement / coffre de secrets). Les tenants désignent les fournisseurs par leur nom. `tenants.allowed_providers` vaut `{mock}` par défaut, et l'activation d'un fournisseur externe est une action owner auditée.
-- Vocabulaire des fournisseurs : il existe une seule valeur canonique, égale à `gen_ai.system` (`openai`, `anthropic`, `mock`, ou le texte libre déclaré par un utilisateur du SDK). Les agents, les spans et les tarifs l'utilisent tous.
+### Fournisseurs LLM
+
+`modules/llm` place chaque fournisseur derrière un même protocole (étape 3 de la Phase 3). Rien ne l'appelle encore : le moteur d'exécution et l'évaluateur `llm_judge` le feront dans des étapes suivantes.
+
+- Le protocole `LLMProvider` a un `name` en lecture seule, la valeur canonique de `gen_ai.system`, et `async complete(request: LLMRequest) -> LLMResponse`.
+- `LLMRequest` : `model` (1 à 128 caractères imprimables), un prompt `system` facultatif, `messages` (1 à 100, de rôle `user` ou `assistant`), `max_tokens` (1 à 32768, 1024 par défaut), une `temperature` facultative (0 à 2) et `timeout_s` (1 à 300, 30 par défaut). Les prompts doivent pouvoir s'encoder en UTF-8 : un surrogate isolé est donc refusé avant qu'un fournisseur ne s'exécute.
+- `LLMResponse` : `provider`, `model` (1 à 128 caractères imprimables), `text`, `input_tokens` et `output_tokens` (entiers stricts de 0 à 100000000), `latency_ms` (0 à 2^31 - 1) et `finish_reason` (64 caractères imprimables au plus, ou null).
+- Les trois modèles sont figés et refusent les champs inconnus. Les prompts et le texte de la réponse n'apparaissent pas dans leurs reprs, donc une requête journalisée ne les contient jamais.
+
+Les erreurs portent un `kind`, que lit la politique de relance du moteur d'exécution (la liste `on` d'une étape), et un message générique fixe :
+
+| Kind | Erreur | Levée pour |
+| - | - | - |
+| `rate_limited` | `RateLimited` | HTTP 429. `retry_after_s` vient de `Retry-After`, en secondes ou sous forme de date HTTP, plafonné à 300 s, et vaut null quand l'en-tête manque ou est illisible. |
+| `timeout` | `Timeout` | HTTP 408 et 504, un timeout httpx, ou l'échéance totale de la requête (`timeout_s`). |
+| `invalid_request` | `InvalidRequest` | HTTP 400, 404, 413 et 422, et un modèle mock inconnu. |
+| `provider_error` | `ProviderError` | Tout autre statut hors 2xx (401, 403, 3xx puisque les redirections ne sont pas suivies, 5xx, 529), une erreur de transport, un corps de plus de 4 MiB, un corps de succès compressé, une réponse qui échoue à la validation, et un appel sur un client fermé. |
+
+Le `code` d'une erreur garde le `error.type` (ou le `error.code`) du fournisseur seulement s'il compte 1 à 64 lettres minuscules ou underscores, si bien qu'aucune clé ni aucune URL n'y tient. Sinon il vaut null.
+
+Implémentations :
+- `MockProvider(seed)` ne fait aucune I/O et ne dort jamais. Il connaît `mock-small` et `mock-large`, et tout autre modèle reçoit `InvalidRequest`. Le texte, les nombres de tokens et une latence entre 20 et 499 ms viennent d'un SHA-256 de la graine et de la requête : la même requête donne donc toujours la même réponse. Un marqueur dans un prompt lève l'erreur correspondante : `[mock:rate_limited]` (avec `retry_after_s` à null, pour que les tests n'attendent jamais), `[mock:timeout]`, `[mock:provider_error]` et `[mock:invalid_request]`. Le modèle est vérifié avant les marqueurs. La sortie s'arrête à `max_tokens`, avec `finish_reason` à `length` quand elle est coupée et à `stop` sinon.
+- `OpenAICompatibleProvider` envoie un POST à `{base_url}/chat/completions` avec `Authorization: Bearer`. Le prompt système passe en premier, sous forme de message `system`. Son `name` est `AGENTOPS_OPENAI_COMPAT_SYSTEM`. Le corps porte `max_tokens` ; les modèles OpenAI récents attendent `max_completion_tokens`, ce que l'étape du moteur d'exécution vérifiera.
+- `AnthropicProvider` envoie un POST à `{base_url}/v1/messages` avec `x-api-key` et `anthropic-version: 2023-06-01`. Le prompt système est le champ `system` de premier niveau, le texte réunit les blocs `text`, et `finish_reason` reprend `stop_reason`.
+- Chacun des deux fournisseurs HTTP a son propre client httpx, sans redirections, sans proxy venu de l'environnement, avec vérification TLS et un plafond de 4 MiB sur le corps. [security-model.md](security-model.md#fournisseurs-llm) liste ces contrôles.
+
+Configuration (côté serveur uniquement ; un fournisseur est configuré quand sa clé est définie) :
+
+| Variable | Défaut | Rôle |
+| - | - | - |
+| `AGENTOPS_OPENAI_COMPAT_BASE_URL` | `https://api.openai.com/v1` | URL de base de l'endpoint compatible OpenAI. |
+| `AGENTOPS_OPENAI_COMPAT_API_KEY` | non définie | Sa clé : ASCII imprimable sans espace. |
+| `AGENTOPS_OPENAI_COMPAT_SYSTEM` | `openai` | Son nom dans le registre et son `gen_ai.system`. Doit correspondre à `^[a-z0-9][a-z0-9._-]{0,63}$` ; `mock` et `anthropic` sont refusés, pour qu'il ne puisse pas remplacer un autre fournisseur. |
+| `AGENTOPS_ANTHROPIC_BASE_URL` | `https://api.anthropic.com` | URL de base de l'API Anthropic. |
+| `AGENTOPS_ANTHROPIC_API_KEY` | non définie | Sa clé : ASCII imprimable sans espace. |
+| `AGENTOPS_LLM_MOCK_SEED` | `42` | Graine de `MockProvider`. |
+
+Registre et résolution :
+- Au démarrage, le lifespan de l'application appelle `build_registry(settings)` et range le résultat dans `app.state.llm_providers`. Le registre contient toujours `mock`, contient le fournisseur compatible OpenAI sous son nom de système quand sa clé est définie, et contient `anthropic` quand cette clé-là est définie. À l'arrêt, `close_registry` ferme les clients HTTP avant Redis et la base. Chaque démarrage construit des clients neufs, car un client httpx fermé ne peut pas être rouvert.
+- `resolve(registry, tenant_allowed_providers, name)` vérifie d'abord la liste d'autorisation du tenant, pour qu'un tenant ne puisse pas sonder les clés que détient le serveur. Une étape peut désigner le fournisseur compatible OpenAI par son nom de système (par exemple `groq`) ou par `openai`, et les deux passent par l'entrée `openai` de la liste d'autorisation. Tout autre nom est vérifié tel quel. Un nom absent de la liste reçoit un 422 `provider_not_allowed`. Un nom personnalisé inconnu comme `azure` ne peut jamais être autorisé, et reçoit donc ce code lui aussi.
+- Un nom autorisé sans fournisseur configuré reçoit un 422 `provider_not_configured`. Ces deux erreurs sont des erreurs de validation et non des `LLMError`, donc la politique de relance ne les voit jamais.
+
+Tenants et vocabulaire :
+- Les URL de base et les identifiants viennent uniquement de la configuration du serveur (environnement / coffre de secrets). Les tenants désignent les fournisseurs par leur nom. `tenants.allowed_providers` vaut `{mock}` par défaut, et l'activation d'un fournisseur externe est une action owner auditée. Son vocabulaire (`mock`, `openai`, `anthropic`) reste une constante du code.
+- Vocabulaire des fournisseurs : il existe une seule valeur canonique, égale à `gen_ai.system` (`openai`, `anthropic`, `mock`, le nom de système configuré pour le fournisseur compatible OpenAI, ou le texte libre déclaré par un utilisateur du SDK). Les agents, les spans et les tarifs l'utilisent tous.
+
+### Coût
 - Le coût est calculé côté serveur à l'ingestion, à partir de la table versionnée `model_prices`, avec le prix en vigueur à la date du span (sa fin, sinon son début, en UTC). La recherche essaie d'abord une correspondance exacte `(provider, model)`. Sinon, une ligne de prix dont le modèle est un préfixe du modèle du span ne s'applique que si le reste du nom est un suffixe de date ou d'alias : `-20240806`, `-2024-08-06`, `-latest`, ou la même chose après `@`. Tout le reste est un modèle inconnu.
 - La conception disait d'abord « le plus long préfixe l'emporte ». Une simple règle de préfixe valoriserait `gpt-4o-mini` au tarif de `gpt-4o`, ou un nouveau `claude-opus-5-6` au tarif de `claude-opus-5`, alors que ce sont des modèles différents, à des prix différents. Avec le suffixe obligatoire, un nom donné ne peut correspondre qu'à un seul préfixe au plus, donc la règle du plus long préfixe ne change jamais le résultat.
 - Un prix calculé l'emporte toujours, et le `usage.cost_usd` du client est alors ignoré. Le coût du client n'est gardé que si aucun prix ne s'applique (`cost_source = client_reported`) ; sinon `cost_source = unknown_model` et `cost_usd = NULL`. Les tarifs sont des données de seed accompagnées d'une date `effective_from` et d'une note de source, jamais des constantes dans le code, et l'interface présente tous les coûts comme *estimés*. Les règles complètes sont dans [database-schema.md](database-schema.md#sémantique-des-coûts).
