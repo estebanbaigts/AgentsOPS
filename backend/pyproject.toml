@@ -17,6 +17,7 @@ dependencies = [
     "argon2-cffi>=25.1,<26",
     "pyjwt>=2.15,<3",
     "cryptography>=51,<52",
+    "httpx>=0.29,<0.30",
 ]
 
 [dependency-groups]
@@ -24,7 +25,6 @@ dev = [
     "pytest>=9.2,<10",
     "pytest-asyncio>=1.5,<2",
     "pytest-cov>=7.1,<8",
-    "httpx>=0.29,<0.30",
     "ruff>=0.17,<0.18",
     "mypy>=2.4,<3",
 ]

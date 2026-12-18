@@ -26,6 +26,7 @@ from agentops_server.modules.audit_logs.router import router as audit_logs_route
 from agentops_server.modules.auth.router import router as auth_router
 from agentops_server.modules.executions.router import router as executions_router
 from agentops_server.modules.invitations.router import router as invitations_router
+from agentops_server.modules.llm.registry import build_registry, close_registry
 from agentops_server.modules.pricing.router import router as pricing_router
 from agentops_server.modules.tenants.router import router as tenants_router
 from agentops_server.security.rate_limit import PreAuthRateLimitMiddleware, RateLimiter
@@ -47,8 +48,12 @@ def create_app(settings: Settings | None = None, clock: Clock = utc_now) -> Fast
     rate_limiter = RateLimiter(redis, clock)
 
     @asynccontextmanager
-    async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        # Fresh clients per startup: a closed httpx client cannot be reopened.
+        llm_providers = build_registry(settings)
+        app.state.llm_providers = llm_providers
         yield
+        await close_registry(llm_providers)
         await redis.aclose()
         await database.dispose()
 
