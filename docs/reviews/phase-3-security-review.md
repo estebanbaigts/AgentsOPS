@@ -55,3 +55,54 @@ Tests à la fin de l'étape : 1244 réussis, 95 % de couverture (100 % sur `modu
 - Le vocabulaire de `allowed_providers` reste une constante du code, donc le serveur détient au plus un endpoint compatible OpenAI.
 
 La liste complète se trouve dans [security-model.md § Limites connues et risques résiduels](../security-model.md#limites-connues-et-risques-résiduels).
+
+## Jalon 5, partie 2 : définitions de workflows (étape 5a)
+
+Date : 2026-12-19
+
+### Périmètre
+
+Étape 5a de la Phase 3 : la migration 0007 (la table `workflows` et `executions_workflow_fkey`), le paquet `modules/runtime` (le schéma de définition v1, le service et les trois routes), l'action d'audit `workflow.created` et le routeur dans `main.py`. Deux petits déplacements l'accompagnent : `MULTILINE_PRINTABLE` vit désormais dans `core/text.py`, et l'utilitaire de clés de l'ingestion est public sous le nom `object_keys` dans `modules/executions/service.py`. Pas encore commité.
+
+Rien n'exécute encore de workflow. Le runner, les quotas et les tâches de nettoyage du runtime arrivent à l'étape 5b, qui ferme le jalon 5.
+
+### Méthode
+
+Trois relecteurs ont travaillé chacun sous un seul angle : définition, tenants et API. Ils ont signalé 7 constats, qui se ramènent à 6 problèmes distincts, puisque les angles tenants et API ont relevé le même. Un seul est majeur et aucun n'est critique. Le correcteur les a tous reproduits, et chaque nouveau test de non-régression échouait sur l'ancien code avant le correctif.
+
+Le contrôle final a lancé ruff, ruff format check, mypy strict, la vérification du lockfile uv, le grep des tirets et toute la suite sous couverture, puis 47 mutations sur une copie de travail hors du dépôt. 42 ont été détectées, dont chaque correctif et les règles centrales : branches uniquement vers l'avant, références, liste des arguments d'outil autorisés, les deux plafonds de taille, refus des secrets sans écho, liste des fournisseurs autorisés, plafond par tenant, RLS et droits, clé étrangère des exécutions et ligne d'audit sans la définition. Cinq ont survécu : la suppression du verrou consultatif, le remplacement de la config de masquage du tenant par celle par défaut, la correspondance du nom compatible OpenAI, le drapeau ASCII du motif des templates, et le filtre par tenant dans `get()`, que la RLS forcée couvre. Des sondes ont aussi montré qu'une entrée imbriquée sur 3000 niveaux reçoit un 422 et non un 500. Le contrôle a donné une validation sous conditions, avec 5 constats mineurs.
+
+Les correctifs du contrôle final ont fermé les 5. Deux tests de non-régression échouaient sur l'ancien code. Les trois autres tests protègent contre une mutation, et chacun échoue une fois sa mutation appliquée. Le script de mutation complet n'a pas été relancé.
+
+### Constats
+
+| Gravité | Problème | Résultat |
+| - | - | - |
+| Majeur | La vérification des secrets sautait les clés d'objet. Un secret utilisé comme nom de propriété dans `input_schema` était stocké en clair et renvoyé à chaque viewer et à chaque clé `read`. | Corrigé. Les clés sont analysées aussi et signalées sous le chemin de leur parent, par exemple `input_schema.properties contains a secret`. |
+| Mineur | Les corps des 422 reprenaient des valeurs du client : le message de pydantic pour un `type` d'étape invalide le citait, et `loc` contenait les clés choisies par le client dans `properties` et `args`. | Corrigé. Un discriminateur appelable donne le message fixe `type must be llm, tool or branch`, et des validateurs lancés avant l'analyse donnent à `properties` et `args` un message fixe qui ne nomme aucune clé. |
+| Mineur | `max_length` sur `properties`, et l'absence totale de limite sur `args`, n'empêchaient pas pydantic de vérifier chaque entrée : une requête de 59 Ko renvoyait 5000 erreurs dans une réponse de 709 Ko. | Corrigé par les mêmes validateurs, qui donnent une seule erreur par table. |
+| Mineur | Un segment de chemin après l'id d'étape pouvait commencer par `_`, donc `${steps.plan.__class__.__init__.__globals__}` était accepté dans les templates et les chemins de branche, et stocké pour de bon. | Corrigé. Chaque segment après le premier commence par une lettre ou un chiffre, et le motif des templates est en ASCII seulement (`(?a:...)`). |
+| Mineur | L'ordre du plus récent au plus ancien pouvait contredire l'ordre des versions. `created_at` venait du début de la requête, lu avant le verrou qui numérote les versions, donc la liste pouvait afficher la version 1 au-dessus de la version 2. Deux angles l'ont signalé. | Corrigé. Sous le verrou, `created_at` est fixé au moins 1 µs après la version la plus récente de l'agent, donc l'ordre de la liste suit celui des versions. |
+| Mineur | Dès qu'il existait des exécutions runtime, un downgrade de 0007 suivi d'un upgrade échouait : leur `workflow_id` ne pointait vers rien, donc la clé étrangère ne pouvait pas revenir. | Corrigé. Le downgrade supprime les exécutions qui ont un `workflow_id`, et leurs spans par cascade, avant de supprimer la clé étrangère et la table. |
+| Mineur (contrôle final) | Chaque chaîne passait seule par le moteur de masquage, donc un secret utilisé comme clé du JSON contenu dans un prompt était stocké et renvoyé dans le 201. L'ingestion attrape ce cas. | Corrigé. Chaque chaîne est vérifiée avec les clés du JSON qu'elle contient, via `object_keys`. |
+| Mineur (contrôle final) | `retry.on` n'avait pas de longueur maximale : 15000 entrées dans un corps de 45 Ko donnaient 15000 erreurs et une réponse de 2 Mo. | Corrigé. `retry.on` contient au plus 3 entrées. |
+| Mineur (contrôle final) | Le test de création simultanée lançait ses deux requêtes l'une après l'autre, donc il passait même sans le verrou consultatif. | Corrigé. Les deux requêtes se rencontrent avant le verrou, et le test échoue sans lui. |
+| Mineur (contrôle final) | Aucun test ne montrait que la `redaction_config` propre au tenant s'applique aux définitions, donc la config par défaut pouvait la remplacer avec tous les tests au vert. | Corrigé. Un test définit `denied_keys` avec `PATCH /tenant` et attend un 422 `definition_secret`. |
+| Mineur (contrôle final) | Deux branches n'avaient pas de test : le drapeau ASCII du motif des templates et la correspondance du nom système compatible OpenAI vers `openai`. | Corrigé. Un cas accepté couvre le drapeau, et un test de route avec le nom système `azure.openai` couvre la correspondance. |
+
+### Verdict
+
+Le jalon 5, partie 2 (définitions de workflows), est validé : aucun constat critique, et aucun constat majeur encore ouvert. Le jalon 5 dans son ensemble se ferme avec l'étape 5b.
+
+Tests à la fin de l'étape : 1442 réussis, dont 171 dans `tests/runtime`, 95 % de couverture (100 % sur `modules/runtime`), ruff, ruff format check et mypy strict sans erreur.
+
+### Risques résiduels
+
+- La vérification des secrets repose sur le moteur de masquage heuristique, donc un secret dans un format inconnu peut quand même être stocké dans `workflows.definition` et affiché à tous les lecteurs du tenant.
+- Une URL dans un prompt ou dans un argument d'outil est acceptée. Aucun outil v1 n'utilise le réseau.
+- La vérification à la création prouve seulement qu'une étape référencée vient plus tôt dans la liste. Une branche peut la sauter, donc le runner de l'étape 5b devra gérer une référence à une étape qui ne s'est pas exécutée.
+- Revenir en arrière sur 0007 supprime toutes les exécutions runtime et leurs spans. Il n'en existe aucune avant l'étape 5b.
+- Les créations simultanées ne sont testées que dans un seul processus.
+- Le module runtime importe `object_keys` depuis le module des exécutions. Le déplacer dans `security/redaction` supprimerait ce lien s'il devient gênant.
+
+La liste complète se trouve dans [security-model.md § Limites connues et risques résiduels](../security-model.md#limites-connues-et-risques-résiduels).

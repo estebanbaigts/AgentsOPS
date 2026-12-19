@@ -6,7 +6,7 @@ AgentOps is an observability, evaluation and reliability platform for AI agents.
 
 ## Status
 
-Phase 1 (architecture) is approved. Phase 2 (backend foundation) is complete, pending the end of phase checkpoint. Phase 3 (observability and runtime) has started: model prices, the cost lookup, analytics, the LLM providers, and the Celery worker with the abandoned execution reaper are done. This section lists only what is implemented and validated, and it is updated at the end of each phase.
+Phase 1 (architecture) is approved. Phase 2 (backend foundation) is complete, pending the end of phase checkpoint. Phase 3 (observability and runtime) has started: model prices, the cost lookup, analytics, the LLM providers, the Celery worker with the abandoned execution reaper, and workflow definitions (step 5a of the runtime) are done. This section lists only what is implemented and validated, and it is updated at the end of each phase.
 
 | Area | State |
 | - | - |
@@ -20,6 +20,7 @@ Phase 1 (architecture) is approved. Phase 2 (backend foundation) is complete, pe
 | Backend: analytics | Implemented and tested (1015 tests, 94% coverage) |
 | Backend: LLM providers (mock, OpenAI compatible, Anthropic) | Implemented and tested (1244 tests, 95% coverage) |
 | Backend: Celery worker, beat and abandoned execution reaper | Implemented and tested (1271 tests, 95% coverage) |
+| Backend: runtime workflow definitions (step 5a; runs come in step 5b) | Implemented and tested (1442 tests, 95% coverage) |
 | SDK, frontend, infra | Not started |
 
 ## Documentation

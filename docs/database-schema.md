@@ -118,18 +118,25 @@ agents                                           # appartient au tenant, RLS for
   # 1000 agents au plus par tenant : l'API prend un verrou consultatif par tenant, insère, puis compte
   # les statistiques (nombre, taux de succès, dernière exécution, durée médiane, coût) sont calculées à partir des exécutions à chaque lecture
 
-workflows
+workflows                                        # appartient au tenant, RLS forcée (migration 0007)
   id uuid PK, tenant_id uuid NOT NULL, UNIQUE (tenant_id, id)
   agent_id uuid NOT NULL, FK (tenant_id, agent_id) → agents
-  name text NOT NULL
-  version integer NOT NULL, UNIQUE (tenant_id, agent_id, name, version)
-  definition jsonb NOT NULL                      # schéma v1 validé ; immuable
-  created_by uuid, created_at timestamptz
+  name text NOT NULL                             # CHECK de 1 à 100 caractères imprimables
+  version integer NOT NULL CHECK (version >= 1), UNIQUE (tenant_id, agent_id, name, version)
+  definition jsonb NOT NULL                      # schéma v1 validé, stocké sous forme normalisée ; immuable
+    CHECK (jsonb_typeof(definition) = 'object')
+    CHECK (octet_length(definition::text) <= 65536)
+  created_by uuid NULL                           # FK → users ON DELETE SET NULL, comme api_keys.created_by
+  created_at timestamptz NOT NULL DEFAULT now()
+  INDEX (tenant_id, agent_id, created_at DESC, id DESC)   # liste des versions, la plus récente en premier
+  # agentops_app : SELECT, INSERT ; ni UPDATE ni DELETE, donc un changement crée une nouvelle version
+  # agentops_auth : aucun droit
+  # 10000 versions au plus par tenant : l'API prend un verrou consultatif par tenant, compte, puis numérote la version
 
 executions                                       # appartient au tenant, RLS forcée (migration 0005)
   id uuid PK, tenant_id uuid NOT NULL, UNIQUE (tenant_id, id)
   agent_id uuid NOT NULL, FK (tenant_id, agent_id) → agents
-  workflow_id uuid NULL                          # FK (tenant_id, workflow_id) → workflows arrive avec le moteur d'exécution
+  workflow_id uuid NULL                          # FK (tenant_id, workflow_id) → workflows (executions_workflow_fkey, migration 0007)
   trace_id char(32) NOT NULL CHECK (trace_id ~ '^[0-9a-f]{32}$'), UNIQUE (tenant_id, trace_id)   # clé d'idempotence pour la création
   origin text NOT NULL CHECK (origin IN ('sdk','runtime','demo'))
   CHECK ((origin = 'runtime') = (workflow_id IS NOT NULL))
@@ -197,6 +204,12 @@ model_prices                                     # données de référence globa
   # agentops_app : SELECT uniquement
   # agentops_auth : aucun droit
 ```
+
+### Workflows
+
+La migration 0007 crée `workflows` et ajoute `executions_workflow_fkey` : une exécution runtime désigne donc toujours un workflow de son propre tenant. Le CHECK `executions_runtime_workflow` liait déjà `workflow_id` à `origin = 'runtime'`. L'API mesure la taille de la définition sous sa forme texte jsonb avant l'insertion, donc une définition que le CHECK refuserait reçoit un 422 au lieu d'un 500.
+
+Le downgrade de 0007 supprime toutes les exécutions qui ont un `workflow_id` (leurs spans partent avec elles par cascade), puis supprime la clé étrangère et la table. Une exécution runtime ne peut pas exister sans son workflow, et une ligne orpheline ferait échouer la clé étrangère lors d'un upgrade suivant. Aucune exécution runtime n'existe avant l'étape 5b, mais ensuite un retour en arrière au delà de 0007 fait perdre cet historique de lancements.
 
 ### Prix des modèles
 

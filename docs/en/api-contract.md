@@ -120,9 +120,19 @@ A deadlock between two writers reruns the whole transaction, up to 3 attempts.
 ### Runtime
 | Method | Path | Access |
 | - | - | - |
-| POST / GET | /agents/{agent_id}/workflows | member / viewer. POST creates a new immutable version. |
-| GET | /workflows/{id} | viewer |
-| POST | /workflows/{id}/runs | member. Quota check, then 202 with the execution id (PENDING, enqueued after commit). |
+| POST | /agents/{agent_id}/workflows | member. Body: `name` (1 to 100 printable characters, stripped) and `definition` (the v1 schema, see [architecture.md](architecture.md#execution-runtime-server-side)). Unknown fields get 422. Creates the next version of that name for the agent, starting at 1. Returns 201 with `id`, `agent_id`, `name`, `version`, `definition` (the stored form, defaults included), `created_by` and `created_at`. An unknown agent or another tenant's agent gets 404. A tenant holds at most 10000 workflow versions, so a create past that gets 409 `workflow_limit`. |
+| GET | /agents/{agent_id}/workflows | viewer / read. Keyset pagination ordered by `created_at` then `id`, descending, so the newest version comes first. Optional `name` filter (exact match). Each item has `id`, `agent_id`, `name`, `version`, `created_by` and `created_at`, without the definition. An unknown agent or another tenant's agent gets 404. |
+| GET | /workflows/{workflow_id} | viewer / read. Returns the item with its `definition`. An unknown workflow or another tenant's workflow gets 404. |
+| POST | /workflows/{workflow_id}/runs | member. Comes in step 5b: quota check, then 202 with the execution id (PENDING, enqueued after commit). |
+
+The create route answers 403 to an API key, whatever its scopes. No route changes or deletes a version, so a change is a new version. A create writes a `workflow.created` audit row with the agent id and the name in the details, never the definition.
+
+Versions of one name are numbered under a per tenant lock, so two concurrent creates get 1 and 2 instead of a 500. In an agent's list, newest first matches version order: a new version's `created_at` is at least 1 µs after the agent's newest one, so it can carry microseconds (for example `...39.000001Z`).
+
+A rejected definition gets one of these errors, and none echoes the submitted value:
+- `validation` (422): schema errors, a definition over 65536 bytes (measured on the raw JSON and again on the stored jsonb text), and reference or branch errors, whose message gives the path, for example `steps[1].then: must name a step after the branch`. A bad step `type` gets the fixed message `type must be llm, tool or branch`. A bad `input_schema.properties` map or tool `args` map gets one fixed error that names no key, so thousands of bad entries still give one error.
+- `provider_not_allowed` (422): an `llm` step names a provider outside the tenant's `allowed_providers`. `detail` names the step id.
+- `definition_secret` (422): the redaction engine, run with the tenant's `redaction_config`, found something in a string, in a key or in the keys of JSON held in a string. `detail` gives the field path, for example `steps[0].prompt_template contains a secret`, and a key is reported under the path of its parent.
 
 ### LLM monitoring and analytics
 | Method | Path | Access | Notes |

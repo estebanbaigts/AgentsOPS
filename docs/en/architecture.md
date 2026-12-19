@@ -218,7 +218,7 @@ PENDING ──▶ RUNNING ──▶ COMPLETED
 | runtime | PENDING / RUNNING → CANCELLED | `POST /executions/{id}/cancel`; the runner re-reads status before each step and stops |
 | any | PENDING → re-enqueued | reaper, for runtime executions still PENDING after 5 min (lost enqueue) |
 
-The sdk rows are implemented: the API rows in Phase 2 step 9, and the reaper in Phase 3 step 4 (see [Worker](#worker)). The runtime rows and their reapers come with the runtime, in Phase 3 step 5.
+The sdk rows are implemented: the API rows in Phase 2 step 9, and the reaper in Phase 3 step 4 (see [Worker](#worker)). The runtime rows and their reapers come with the runner, in Phase 3 step 5b.
 
 Terminal states are final. Every transition to a terminal state is a conditional `UPDATE ... WHERE status IN ('PENDING', 'RUNNING')`, and the runtime start uses `WHERE status = 'PENDING'`. Repeating the same terminal transition is an idempotent no-op: a completion with the same status, or a cancel of a CANCELLED execution. A different terminal status returns 409 `already_terminal`. Late spans for a terminal execution are stored, since they happened, and they update its totals, but they never change its status.
 
@@ -236,28 +236,51 @@ The full contract is in [api-contract.md](api-contract.md#ingestion). In short:
 
 ### Execution runtime (server-side)
 
-The runtime runs declarative workflows only. The v1 definition schema is validated with Pydantic and immutable per version:
+The runtime runs declarative workflows only. Phase 3 step 5a delivers the definitions: the `workflows` table, the v1 schema in `modules/runtime/definition.py` and the routes that create and read versions (see [api-contract.md](api-contract.md#runtime)). Runs, the runner, quotas and the runtime reapers arrive in step 5b.
+
+Pydantic validates a definition once, when its version is created, and the version is then immutable:
 
 ```json
 {
   "deadline_s": 120,
-  "input_schema": { "type": "object" },
+  "input_schema": {
+    "type": "object",
+    "properties": { "query": { "type": "string" } },
+    "required": ["query"]
+  },
   "steps": [
     { "id": "plan", "type": "llm", "provider": "mock", "model": "mock-small",
       "prompt_template": "Plan research for: $query", "timeout_s": 30,
       "retry": { "max_attempts": 3, "backoff_s": 1.0, "on": ["rate_limited", "timeout", "provider_error"] } },
     { "id": "search", "type": "tool", "tool": "mock_search", "args": { "query": "$query" }, "timeout_s": 10 },
     { "id": "check", "type": "branch",
-      "if": { "path": "steps.search.output.count", "equals": 0 }, "then": "fallback", "else": "summarize" }
+      "if": { "path": "steps.search.output.count", "equals": 0 }, "then": "fallback", "else": "summarize" },
+    { "id": "fallback", "type": "tool", "tool": "template", "args": { "text": "No result for $query" } },
+    { "id": "summarize", "type": "llm", "provider": "mock", "model": "mock-small",
+      "prompt_template": "Summarize: ${steps.search.output}" }
   ]
 }
 ```
 
-- `prompt_template` and tool args use `string.Template` substitution from the execution input and earlier step outputs. There is no expression language and no `eval`.
-- The v1 built-in tools are `calculator` (AST-restricted arithmetic), `json_extract`, `template` and `mock_search` (deterministic fixtures). There are no network tools.
-- `provider` is a name from the server's configured provider list and must be in the tenant's `allowed_providers`. Definitions cannot contain URLs or credentials.
-- Each step has a timeout and a retry policy (exponential backoff with jitter, retryable error classes). Each attempt is a span with its `attempt` number, with a `retry` span between attempts. `asyncio.timeout(deadline_s)` enforces the global deadline; the Celery `time_limit` (`deadline_s + 30`) is only a backstop.
+- The top level holds `deadline_s` (1 to 600, default 120), `input_schema` and `steps` (1 to 50). Every object refuses unknown fields, types are strict, and NaN and Infinity are refused.
+- `input_schema` is a flat subset of JSON Schema. `type` is `object`, `properties` maps at most 32 names to a `type` of `string`, `integer`, `number` or `boolean`, and `required` lists declared names without repeats. Names match `^[a-z][a-z0-9_]{0,31}$`, and `input` and `steps` are reserved. Nested objects and arrays are not accepted.
+- Step ids follow the same pattern, are unique and cannot be `input` or `steps`. A step has one of three types:
+  - `llm`: `provider`, `model` (1 to 128 printable characters), `prompt_template` (1 to 16384 characters, newlines and tabs allowed), an optional `system_template` (at most 16384), `max_tokens` (1 to 32768, default 1024), an optional `temperature` (0 to 2), `timeout_s` (1 to 300, default 30) and `retry`.
+  - `tool`: `tool` (`mock_search` or `template`), `args` with exactly the names that tool takes (`query` for `mock_search`, `text` for `template`), each at most 4096 characters, `timeout_s` (1 to 60, default 10) and `retry`.
+  - `branch`: `if` (a `path`, and an `equals` that is a string of at most 4096 characters, an integer, a boolean or null), `then` and `else`.
+- `retry` has `max_attempts` (1 to 5, default 1), `backoff_s` (0 to 30, default 1.0) and `on`, a subset of `rate_limited`, `timeout` and `provider_error` without repeats (all three by default).
+- `prompt_template`, `system_template` and tool args use `string.Template` with dotted names. There is no expression language and no `eval`. `$query` or `${input.query}` reads an input property, `${steps.plan.output}` reads what an earlier step returned, and `$$` writes a literal `$`. Every path segment after the first starts with a letter or a digit, so a path cannot name a dunder attribute. Inputs are scalars, so a path under one, such as `$query.first`, is refused.
+- References are resolved at creation. A template or a branch path that names an unknown input, or a step that does not come earlier in the list, gets 422. The `then` and `else` of a branch must name steps after it. Branches only jump forward, so every run terminates.
+- `provider` must be in the tenant's `allowed_providers`. The OpenAI compatible provider goes through the entry `openai` whatever its system name, as in `resolve`. Whether the server holds a key for that provider is not checked at creation.
+- The v1 built-in tools are `mock_search` (deterministic fixtures) and `template`. `calculator` and `json_extract` were dropped from v1 by user decision on 2026-12-19. There are no network tools.
+- No field takes a URL or a credential, since unknown fields are refused. A URL written inside a prompt is accepted. Secrets are refused: every string and every key of the definition, and the keys of JSON held in a string, go through the redaction engine with the tenant's settings, and any finding gets 422 `definition_secret`.
+- The raw definition is at most 65536 bytes of UTF-8 JSON, measured with jsonb spacing before parsing. The stored form is measured again in Postgres as jsonb text, because jsonb writes some numbers out at length and defaults add fields, and a CHECK on the table holds the same cap.
+- The stored form is the normalised definition: defaults filled in, with `if` and `else` under their JSON names.
+
+Step 5b adds runs on top of these definitions:
+- Each step has a timeout and a retry policy (exponential backoff with jitter, on the error kinds in `on`). Each attempt is a span with its `attempt` number, with a `retry` span between attempts. `asyncio.timeout(deadline_s)` enforces the global deadline; the Celery `time_limit` (`deadline_s + 30`) is only a backstop.
 - Per-tenant quotas are checked before enqueue and again inside the task: concurrent runtime executions, LLM tokens per day and estimated cost per day.
+- A branch can skip steps, and a later step can still name a skipped step's output, because the check at creation only proves the step comes earlier in the list. The runner has to handle that case.
 
 ## 4. LLM monitoring and cost
 

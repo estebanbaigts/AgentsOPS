@@ -55,3 +55,54 @@ Tests at the end of the step: 1244 passing, 95% coverage (100% on `modules/llm` 
 - The `allowed_providers` vocabulary is still a code constant, so the server holds one OpenAI compatible endpoint at most.
 
 The full list is in [security-model.md § Known limitations and residual risks](../security-model.md#known-limitations-and-residual-risks).
+
+## Gate 5, part 2: workflow definitions (step 5a)
+
+Date: 2026-12-19
+
+### Scope
+
+Phase 3 step 5a: migration 0007 (the `workflows` table and `executions_workflow_fkey`), the `modules/runtime` package (the v1 definition schema, the service and the three routes), the `workflow.created` audit action and the router in `main.py`. Two small moves come with it: `MULTILINE_PRINTABLE` now lives in `core/text.py`, and ingestion's key helper is public as `object_keys` in `modules/executions/service.py`. Not committed yet.
+
+Nothing runs a workflow yet. The runner, the quotas and the runtime reapers come in step 5b, which closes gate 5.
+
+### Method
+
+Three reviewers worked with one lens each: definition, tenancy and API. They reported 7 findings, which come down to 6 distinct problems, since the tenancy and API lenses raised the same one. One is major and none is critical. The fixer reproduced all of them, and each new regression test failed on the old code before the fix.
+
+The final gate ran ruff, the ruff format check, strict mypy, the uv lockfile check, the dash grep and the full suite under coverage, then 47 mutations on a scratch copy outside the repo. 42 were caught, among them every fix and the core rules: forward only branches, references, the tool arg allowlist, both size caps, the secret refusal without echo, the provider allowlist, the tenant cap, RLS and the grants, the executions foreign key and the audit row without the definition. Five survived: removing the advisory lock, replacing the tenant's redaction config with the default one, the mapping of the OpenAI compatible name, the ASCII flag of the template pattern, and the tenant filter in `get()`, which forced RLS covers. Probes also showed that an input nested 3000 levels deep gets 422 rather than 500. The gate gave a conditional pass with 5 minor findings.
+
+The gate fixes closed all 5. Two regression tests failed on the old code. The three other tests guard against a mutation, and each of them fails once its mutation is applied. The full mutation script was not rerun.
+
+### Findings
+
+| Severity | Problem | Outcome |
+| - | - | - |
+| Major | The secret check skipped object keys. A secret used as an `input_schema` property name was stored in plaintext and returned to every viewer and `read` key. | Fixed. Keys are scanned too and reported under the path of their parent, for example `input_schema.properties contains a secret`. |
+| Minor | 422 bodies echoed client values: pydantic's message for a bad step `type` quoted it, and `loc` held the keys the client chose in `properties` and `args`. | Fixed. A callable discriminator gives the fixed message `type must be llm, tool or branch`, and validators that run before parsing give `properties` and `args` one fixed message that names no key. |
+| Minor | `max_length` on `properties`, and no limit at all on `args`, did not stop pydantic from checking every entry: a 59 KB request returned 5000 errors in a 709 KB response. | Fixed by the same validators, which give one error per map. |
+| Minor | A path segment after the step id could start with `_`, so `${steps.plan.__class__.__init__.__globals__}` was accepted in templates and branch paths, and stored for good. | Fixed. Every segment after the first starts with a letter or a digit, and the template pattern is ASCII only (`(?a:...)`). |
+| Minor | Newest first could disagree with version order. `created_at` came from the request start, read before the lock that numbers versions, so the list could show version 1 above version 2. Two lenses reported it. | Fixed. Under the lock, `created_at` is set at least 1 µs after the agent's newest version, so list order follows version order. |
+| Minor | Once runtime executions existed, a downgrade of 0007 followed by an upgrade failed: their `workflow_id` pointed at nothing, so the foreign key could not come back. | Fixed. The downgrade deletes the executions that have a `workflow_id`, and their spans by cascade, before it drops the foreign key and the table. |
+| Minor (final gate) | Each string went to the redaction engine alone, so a secret used as a key of JSON held in a prompt was stored and echoed in the 201. Ingestion catches this case. | Fixed. Each string is checked together with the keys of the JSON it holds, through `object_keys`. |
+| Minor (final gate) | `retry.on` had no length cap: 15000 entries in a 45 KB body gave 15000 errors and a 2 MB response. | Fixed. `retry.on` holds at most 3 entries. |
+| Minor (final gate) | The concurrent create test ran its two requests one after the other, so it passed with the advisory lock removed. | Fixed. The two requests meet before the lock, and the test fails without it. |
+| Minor (final gate) | No test showed that the tenant's own `redaction_config` applies to definitions, so the default config could replace it with every test green. | Fixed. A test sets `denied_keys` with `PATCH /tenant` and expects 422 `definition_secret`. |
+| Minor (final gate) | Two branches had no test: the ASCII flag of the template pattern and the mapping of the OpenAI compatible system name to `openai`. | Fixed. An accept case covers the flag, and a route test with the system name `azure.openai` covers the mapping. |
+
+### Verdict
+
+Gate 5, part 2 (workflow definitions) passes: no critical finding, and no major finding is still open. Gate 5 as a whole closes with step 5b.
+
+Tests at the end of the step: 1442 passing, 171 of them in `tests/runtime`, 95% coverage (100% on `modules/runtime`), ruff, ruff format check and strict mypy clean.
+
+### Residual risks
+
+- The secret check relies on the heuristic redaction engine, so a secret in an unknown format can still be stored in `workflows.definition` and shown to every reader of the tenant.
+- A URL inside a prompt or a tool arg is accepted. No v1 tool uses the network.
+- The check at creation only proves that a referenced step comes earlier in the list. A branch can skip it, so the step 5b runner must handle a reference to a step that did not run.
+- Rolling back 0007 deletes every runtime execution and its spans. None exists before step 5b.
+- Concurrent creates are tested in one process only.
+- The runtime module imports `object_keys` from the executions module. Moving it to `security/redaction` would remove that link if it gets in the way.
+
+The full list is in [security-model.md § Known limitations and residual risks](../security-model.md#known-limitations-and-residual-risks).

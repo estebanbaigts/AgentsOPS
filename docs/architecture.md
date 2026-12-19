@@ -218,7 +218,7 @@ PENDING ──▶ RUNNING ──▶ COMPLETED
 | runtime | PENDING / RUNNING → CANCELLED | `POST /executions/{id}/cancel` ; le runner relit le statut avant chaque étape et s'arrête |
 | toutes | PENDING → remise en file | tâche de nettoyage, pour les exécutions runtime encore en PENDING après 5 min (mise en file perdue) |
 
-Les lignes sdk sont implémentées : les lignes de l'API en Phase 2 étape 9, et la tâche de nettoyage en Phase 3 étape 4 (voir [Worker](#worker)). Les lignes runtime et leurs tâches de nettoyage arriveront avec le moteur d'exécution, en Phase 3 étape 5.
+Les lignes sdk sont implémentées : les lignes de l'API en Phase 2 étape 9, et la tâche de nettoyage en Phase 3 étape 4 (voir [Worker](#worker)). Les lignes runtime et leurs tâches de nettoyage arriveront avec le runner, en Phase 3 étape 5b.
 
 Les états terminaux sont définitifs. Chaque transition vers un état terminal est un `UPDATE ... WHERE status IN ('PENDING', 'RUNNING')` conditionnel, et le démarrage runtime utilise `WHERE status = 'PENDING'`. Rejouer la même transition terminale ne fait rien (idempotence) : une clôture avec le même statut, ou l'annulation d'une exécution déjà CANCELLED. Un autre statut terminal renvoie un 409 `already_terminal`. Les spans qui arrivent après la fin d'une exécution sont stockés, puisqu'ils ont bien eu lieu, et mettent à jour ses totaux, mais ne modifient jamais son statut.
 
@@ -236,28 +236,51 @@ Le contrat complet se trouve dans [api-contract.md](api-contract.md#ingestion). 
 
 ### Moteur d'exécution (runtime) côté serveur
 
-Le moteur d'exécution n'exécute que des workflows déclaratifs. Le schéma de définition v1 est validé avec Pydantic et immuable pour une version donnée :
+Le moteur d'exécution n'exécute que des workflows déclaratifs. L'étape 5a de la Phase 3 livre les définitions : la table `workflows`, le schéma v1 dans `modules/runtime/definition.py` et les routes qui créent et lisent les versions (voir [api-contract.md](api-contract.md#moteur-dexécution-runtime)). Les lancements, le runner, les quotas et les tâches de nettoyage du runtime arrivent à l'étape 5b.
+
+Pydantic valide une définition une seule fois, à la création de sa version, et cette version est ensuite immuable :
 
 ```json
 {
   "deadline_s": 120,
-  "input_schema": { "type": "object" },
+  "input_schema": {
+    "type": "object",
+    "properties": { "query": { "type": "string" } },
+    "required": ["query"]
+  },
   "steps": [
     { "id": "plan", "type": "llm", "provider": "mock", "model": "mock-small",
       "prompt_template": "Plan research for: $query", "timeout_s": 30,
       "retry": { "max_attempts": 3, "backoff_s": 1.0, "on": ["rate_limited", "timeout", "provider_error"] } },
     { "id": "search", "type": "tool", "tool": "mock_search", "args": { "query": "$query" }, "timeout_s": 10 },
     { "id": "check", "type": "branch",
-      "if": { "path": "steps.search.output.count", "equals": 0 }, "then": "fallback", "else": "summarize" }
+      "if": { "path": "steps.search.output.count", "equals": 0 }, "then": "fallback", "else": "summarize" },
+    { "id": "fallback", "type": "tool", "tool": "template", "args": { "text": "No result for $query" } },
+    { "id": "summarize", "type": "llm", "provider": "mock", "model": "mock-small",
+      "prompt_template": "Summarize: ${steps.search.output}" }
   ]
 }
 ```
 
-- `prompt_template` et les arguments d'outil utilisent la substitution `string.Template` à partir de l'entrée de l'exécution et des sorties des étapes précédentes. Il n'y a ni langage d'expressions ni `eval`.
-- Les outils intégrés de la v1 sont `calculator` (arithmétique restreinte par AST), `json_extract`, `template` et `mock_search` (fixtures déterministes). Aucun outil n'accède au réseau.
-- `provider` est un nom pris dans la liste des fournisseurs configurés sur le serveur et doit figurer dans les `allowed_providers` du tenant. Les définitions ne peuvent contenir ni URL ni identifiants.
-- Chaque étape a un timeout et une politique de nouvelles tentatives (backoff exponentiel avec jitter, classes d'erreurs réessayables). Chaque tentative est un span avec son numéro `attempt`, et un span `retry` s'intercale entre deux tentatives. `asyncio.timeout(deadline_s)` impose l'échéance globale ; le `time_limit` de Celery (`deadline_s + 30`) ne sert que de filet de sécurité.
+- Le niveau supérieur contient `deadline_s` (1 à 600, 120 par défaut), `input_schema` et `steps` (1 à 50). Chaque objet refuse les champs inconnus, les types sont stricts, et NaN et Infinity sont refusés.
+- `input_schema` est un sous-ensemble plat de JSON Schema. `type` vaut `object`, `properties` associe au plus 32 noms à un `type` parmi `string`, `integer`, `number` et `boolean`, et `required` liste des noms déclarés, sans doublon. Les noms respectent `^[a-z][a-z0-9_]{0,31}$`, et `input` et `steps` sont réservés. Les objets imbriqués et les tableaux ne sont pas acceptés.
+- Les ids d'étape suivent le même motif, sont uniques et ne peuvent pas valoir `input` ni `steps`. Une étape a l'un de ces trois types :
+  - `llm` : `provider`, `model` (1 à 128 caractères imprimables), `prompt_template` (1 à 16384 caractères, retours à la ligne et tabulations admis), un `system_template` facultatif (16384 au plus), `max_tokens` (1 à 32768, 1024 par défaut), une `temperature` facultative (0 à 2), `timeout_s` (1 à 300, 30 par défaut) et `retry`.
+  - `tool` : `tool` (`mock_search` ou `template`), `args` avec exactement les noms que prend cet outil (`query` pour `mock_search`, `text` pour `template`), chacun de 4096 caractères au plus, `timeout_s` (1 à 60, 10 par défaut) et `retry`.
+  - `branch` : `if` (un `path`, et un `equals` qui est une chaîne de 4096 caractères au plus, un entier, un booléen ou null), `then` et `else`.
+- `retry` a `max_attempts` (1 à 5, 1 par défaut), `backoff_s` (0 à 30, 1.0 par défaut) et `on`, un sous-ensemble sans doublon de `rate_limited`, `timeout` et `provider_error` (les trois par défaut).
+- `prompt_template`, `system_template` et les arguments d'outil utilisent `string.Template` avec des noms pointés. Il n'y a ni langage d'expressions ni `eval`. `$query` ou `${input.query}` lit une propriété de l'entrée, `${steps.plan.output}` lit ce qu'une étape précédente a renvoyé, et `$$` écrit un `$` littéral. Chaque segment de chemin après le premier commence par une lettre ou un chiffre, donc un chemin ne peut pas désigner un attribut dunder. Les entrées sont des scalaires : un chemin sous l'une d'elles, comme `$query.first`, est refusé.
+- Les références sont résolues à la création. Un template ou un chemin de branche qui désigne une entrée inconnue, ou une étape qui ne vient pas plus tôt dans la liste, reçoit un 422. Le `then` et le `else` d'une branche doivent désigner des étapes placées après elle. Les branches ne sautent qu'en avant, donc chaque lancement se termine.
+- `provider` doit figurer dans les `allowed_providers` du tenant. Le fournisseur compatible OpenAI passe par l'entrée `openai`, quel que soit son nom système, comme dans `resolve`. La création ne vérifie pas que le serveur détient une clé pour ce fournisseur.
+- Les outils intégrés de la v1 sont `mock_search` (fixtures déterministes) et `template`. `calculator` et `json_extract` ont été retirés de la v1 sur décision de l'utilisateur le 2026-12-19. Aucun outil n'accède au réseau.
+- Aucun champ n'accepte d'URL ni d'identifiants, puisque les champs inconnus sont refusés. Une URL écrite dans un prompt est acceptée. Les secrets sont refusés : chaque chaîne et chaque clé de la définition, ainsi que les clés du JSON contenu dans une chaîne, passent par le moteur de masquage avec les paramètres du tenant, et toute détection renvoie un 422 `definition_secret`.
+- La définition brute fait au plus 65536 octets de JSON UTF-8, mesurés avec l'espacement jsonb avant l'analyse. La forme stockée est mesurée de nouveau dans Postgres en texte jsonb, parce que jsonb écrit certains nombres en entier et que les valeurs par défaut ajoutent des champs. Un CHECK sur la table impose la même limite.
+- La forme stockée est la définition normalisée : valeurs par défaut remplies, avec `if` et `else` sous leurs noms JSON.
+
+L'étape 5b ajoute les lancements par-dessus ces définitions :
+- Chaque étape a un timeout et une politique de nouvelles tentatives (backoff exponentiel avec jitter, sur les types d'erreur listés dans `on`). Chaque tentative est un span avec son numéro `attempt`, et un span `retry` s'intercale entre deux tentatives. `asyncio.timeout(deadline_s)` impose l'échéance globale ; le `time_limit` de Celery (`deadline_s + 30`) ne sert que de filet de sécurité.
 - Les quotas par tenant sont vérifiés avant la mise en file puis de nouveau dans la tâche : exécutions runtime simultanées, tokens LLM par jour et coût estimé par jour.
+- Une branche peut sauter des étapes, et une étape suivante peut quand même désigner la sortie d'une étape sautée, car la vérification à la création prouve seulement que l'étape vient plus tôt dans la liste. Le runner devra gérer ce cas.
 
 ## 4. Suivi des LLM et des coûts
 

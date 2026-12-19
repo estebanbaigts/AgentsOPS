@@ -120,9 +120,19 @@ Un deadlock entre deux écrivains relance toute la transaction, jusqu'à 3 tenta
 ### Moteur d'exécution (runtime)
 | Méthode | Chemin | Accès |
 | - | - | - |
-| POST / GET | /agents/{agent_id}/workflows | member / viewer. POST crée une nouvelle version immuable. |
-| GET | /workflows/{id} | viewer |
-| POST | /workflows/{id}/runs | member. Vérification du quota, puis 202 avec l'id de l'exécution (PENDING, mise en file après le commit). |
+| POST | /agents/{agent_id}/workflows | member. Body : `name` (1 à 100 caractères imprimables, nettoyé des espaces) et `definition` (le schéma v1, voir [architecture.md](architecture.md#moteur-dexécution-runtime-côté-serveur)). Les champs inconnus reçoivent un 422. Crée la version suivante de ce nom pour l'agent, en commençant à 1. Renvoie 201 avec `id`, `agent_id`, `name`, `version`, `definition` (la forme stockée, valeurs par défaut comprises), `created_by` et `created_at`. Un agent inconnu ou celui d'un autre tenant reçoit un 404. Un tenant détient au plus 10000 versions de workflows, donc une création au delà reçoit un 409 `workflow_limit`. |
+| GET | /agents/{agent_id}/workflows | viewer / read. Pagination par clé triée par `created_at` puis `id`, en ordre décroissant, donc la version la plus récente vient en premier. Filtre `name` facultatif (correspondance exacte). Chaque élément a `id`, `agent_id`, `name`, `version`, `created_by` et `created_at`, sans la définition. Un agent inconnu ou celui d'un autre tenant reçoit un 404. |
+| GET | /workflows/{workflow_id} | viewer / read. Renvoie l'élément avec sa `definition`. Un workflow inconnu ou celui d'un autre tenant reçoit un 404. |
+| POST | /workflows/{workflow_id}/runs | member. Arrive à l'étape 5b : vérification du quota, puis 202 avec l'id de l'exécution (PENDING, mise en file après le commit). |
+
+La route de création répond 403 à une clé d'API, quels que soient ses scopes. Aucune route ne modifie ni ne supprime une version : un changement crée une nouvelle version. Une création écrit une ligne d'audit `workflow.created` avec l'id de l'agent et le nom dans les détails, jamais la définition.
+
+Les versions d'un même nom sont numérotées sous un verrou par tenant, donc deux créations simultanées obtiennent 1 et 2 au lieu d'un 500. Dans la liste d'un agent, l'ordre du plus récent au plus ancien suit l'ordre des versions : le `created_at` d'une nouvelle version est au moins 1 µs après celui de la version la plus récente de l'agent, il peut donc porter des microsecondes (par exemple `...39.000001Z`).
+
+Une définition rejetée reçoit l'une de ces erreurs, et aucune ne reprend la valeur soumise :
+- `validation` (422) : les erreurs de schéma, une définition de plus de 65536 octets (mesurée sur le JSON brut puis de nouveau sur le texte jsonb stocké), et les erreurs de référence ou de branche, dont le message donne le chemin, par exemple `steps[1].then: must name a step after the branch`. Un `type` d'étape invalide reçoit le message fixe `type must be llm, tool or branch`. Une table `input_schema.properties` ou une table `args` d'outil invalide reçoit une seule erreur fixe qui ne nomme aucune clé, si bien que des milliers d'entrées invalides ne donnent toujours qu'une erreur.
+- `provider_not_allowed` (422) : une étape `llm` désigne un fournisseur absent des `allowed_providers` du tenant. `detail` donne l'id de l'étape.
+- `definition_secret` (422) : le moteur de masquage, lancé avec la `redaction_config` du tenant, a trouvé quelque chose dans une chaîne, dans une clé ou dans les clés du JSON contenu dans une chaîne. `detail` donne le chemin du champ, par exemple `steps[0].prompt_template contains a secret`, et une clé est signalée sous le chemin de son parent.
 
 ### Monitoring LLM et analytics
 | Méthode | Chemin | Accès | Notes |
