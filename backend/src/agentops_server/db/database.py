@@ -17,7 +17,7 @@ from sqlalchemy.ext.asyncio import (
     create_async_engine,
 )
 from sqlalchemy.orm import Session, SessionTransaction
-from sqlalchemy.pool import PoolResetState
+from sqlalchemy.pool import Pool, PoolResetState
 
 from agentops_server.core.config import Settings
 
@@ -55,16 +55,17 @@ def _reset_connection(
     dbapi_connection.commit()
 
 
-def _create_engine(url: str) -> AsyncEngine:
-    engine = create_async_engine(url, pool_pre_ping=True, hide_parameters=True)
+def _create_engine(url: str, poolclass: type[Pool] | None) -> AsyncEngine:
+    engine = create_async_engine(url, pool_pre_ping=True, hide_parameters=True, poolclass=poolclass)
     event.listen(engine.sync_engine.pool, "reset", _reset_connection)
     return engine
 
 
 class Database:
-    def __init__(self, settings: Settings) -> None:
-        self.app_engine = _create_engine(settings.database_url.get_secret_value())
-        self.auth_engine = _create_engine(settings.database_auth_url.get_secret_value())
+    def __init__(self, settings: Settings, poolclass: type[Pool] | None = None) -> None:
+        # Worker tasks pass NullPool: a pooled connection cannot outlive its event loop.
+        self.app_engine = _create_engine(settings.database_url.get_secret_value(), poolclass)
+        self.auth_engine = _create_engine(settings.database_auth_url.get_secret_value(), poolclass)
         self._tenant_sessions = async_sessionmaker(
             self.app_engine, sync_session_class=TenantScopedSession, expire_on_commit=False
         )

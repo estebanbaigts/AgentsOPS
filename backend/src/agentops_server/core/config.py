@@ -16,6 +16,7 @@ MASTER_KEY_BYTES: Final = 32
 LOCAL_HOSTS: Final = frozenset({"localhost", "127.0.0.1", "::1"})
 # The other registry names, which the OpenAI compatible provider must not shadow.
 RESERVED_PROVIDERS: Final = frozenset({"mock", "anthropic"})
+BROKER_SCHEMES: Final = frozenset({"redis", "rediss"})
 
 
 class Environment(StrEnum):
@@ -50,6 +51,9 @@ class Settings(BaseSettings):
     anthropic_base_url: str = "https://api.anthropic.com"
     anthropic_api_key: SecretStr | None = None
     llm_mock_seed: int = 42
+    # Worker: the Celery broker, required by the worker and beat only.
+    celery_broker_url: SecretStr | None = None
+    sdk_stale_timeout_min: int = Field(default=30, ge=1, le=1440)
 
     @field_validator("jwt_secret")
     @classmethod
@@ -100,6 +104,13 @@ class Settings(BaseSettings):
         key = value.get_secret_value()
         if not (key.isascii() and key.isprintable() and key.split() == [key]):
             raise ValueError("must be printable ASCII without whitespace")
+        return value
+
+    @field_validator("celery_broker_url")
+    @classmethod
+    def _check_broker_url(cls, value: SecretStr | None) -> SecretStr | None:
+        if value is not None and urlsplit(value.get_secret_value()).scheme not in BROKER_SCHEMES:
+            raise ValueError("must be a redis:// or rediss:// URL")
         return value
 
     @model_validator(mode="after")
