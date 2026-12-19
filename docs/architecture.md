@@ -116,7 +116,7 @@ backend/src/agentops_server/
     evaluations/
     alerts/
     demo/        moteur de simulation déterministe
-  worker/        app celery, wrappers de tâches (minces : appellent les services), planning beat
+  worker/        app celery, pont asyncio, wrappers de tâches (minces : appellent les services), planning beat
   cli.py         commandes d'exploitation (seed de démo, rotation des clés)
   main.py        factory de l'app, middlewares, gestionnaires d'exceptions
 ```
@@ -135,6 +135,59 @@ Règles :
 4. Limitation de débit par principal (Redis).
 5. La session de base scopée au tenant fixe `app.tenant_id` avec `set_config(..., true)` au début de chaque transaction (hook SQLAlchemy `after_begin`, paramètres liés), si bien que la RLS s'applique même quand un service committe plusieurs fois. Les connexions sont réinitialisées à leur retour dans le pool.
 6. Le service s'exécute. Un gestionnaire d'exceptions unique traduit les erreurs du domaine en réponses problem RFC 7807.
+
+### Worker
+
+Le worker existe depuis l'étape 4 de la Phase 3 (`backend/src/agentops_server/worker/`, Celery 5.7 avec le transport Redis). Pour l'instant, il ne lance qu'une tâche planifiée : la tâche de nettoyage des exécutions abandonnées.
+
+`create_celery(settings)`, dans `worker/app.py`, construit l'app. L'attribut de module `app` n'est construit qu'au premier accès : `-A agentops_server.worker.app` fonctionne, et importer le module ne demande aucun paramètre. Sans `AGENTOPS_CELERY_BROKER_URL`, le worker et beat s'arrêtent au démarrage avec `RuntimeError: AGENTOPS_CELERY_BROKER_URL is not set: the worker needs a broker`. Les paramètres Celery :
+
+| Paramètre | Valeur | Effet |
+| - | - | - |
+| `result_backend`, `task_ignore_result` | `None`, `True` | Aucun résultat n'est stocké, donc aucune valeur de retour n'arrive dans Redis. |
+| `task_serializer`, `result_serializer`, `accept_content` | `json`, `json`, `["json"]` | Pickle et tous les autres formats sont refusés. |
+| `task_acks_late`, `task_reject_on_worker_lost` | `True`, `True` | Un message est acquitté après l'exécution de sa tâche, et retourne dans la file si le processus du worker meurt. |
+| `worker_prefetch_multiplier` | `1` | Chaque processus du worker réserve un seul message à la fois. |
+| `broker_connection_retry_on_startup` | `True` | Au démarrage, le worker réessaie de joindre le broker au lieu de s'arrêter. |
+| `worker_hijack_root_logger` | `False` | Celery laisse le logger racine à `core/logging`. |
+| `timezone`, `enable_utc` | `UTC`, `True` | Les plannings tournent en UTC. |
+| `imports` | `agentops_server.worker.app` | Sur macOS, billiard démarre les processus enfants du pool comme des interpréteurs neufs, et cet import leur apporte le receiver de logs et les tâches. Sous Linux, les enfants créés par fork héritent de toute façon des deux. |
+
+Un receiver sur `signals.setup_logging` appelle `configure_worker_logging`, qui lance `configure_logging` puis ajoute le filtre `hide_task_data` : Celery n'installe jamais ses propres handlers, et chaque enregistrement Celery passe par le même masquage que l'API. Ce filtre vit dans `worker/app.py`, donc le processus de l'API n'importe jamais Celery. Il garde hors des logs les arguments et les résultats des tâches, ainsi que le contenu des messages rejetés (le détail est dans [security-model.md](security-model.md#journalisation-et-audit)).
+
+Le pont, `run(coro_factory, *, llm=False)` dans `worker/bridge.py`, donne à chaque tâche une boucle d'événements neuve via `asyncio.run`. Dans cette boucle, la coroutine lit `get_settings()`, ouvre une `Database` avec `NullPool`, ne construit le registre LLM que si `llm=True`, et passe le tout à la tâche dans un `Resources(settings, db, llm)` gelé. Dans le `finally`, elle ferme le registre puis libère les engines. Les engines et les clients HTTP sont liés à la boucle qui les a ouverts, donc rien ne survit à une exécution. `Database` accepte un `poolclass` facultatif, et l'API garde ses engines avec pool. Un test lance deux tâches eager à la suite dans le même processus et échoue sur tout avertissement "different loop", de ressource non fermée, de coroutine jamais attendue ou d'objet détruit. Un autre vérifie que les deux engines utilisent `NullPool`, que les deux exécutions libèrent leur `Database`, et que le registre n'est construit qu'à la demande puis fermé ensuite.
+
+Les tâches sont dans `worker/tasks.py`. Celery ne fournit pas de types, donc mypy le traite comme `Any` (une seule surcharge dans `pyproject.toml`), et les tâches sont enregistrées avec la forme d'appel `shared_task(name=...)(fn)`, parce que mypy en mode strict refuse un décorateur non typé. La seule tâche est `agentops.reap_abandoned_executions`. Elle ne prend aucun argument et renvoie le nombre d'exécutions qu'elle a passées en échec.
+
+Le planning beat est dans `worker/schedule.py` :
+
+| Entrée | Tâche | Fréquence | Options |
+| - | - | - | - |
+| `reap-abandoned-executions` | `agentops.reap_abandoned_executions` | 60 s | `expires` 50 s, pour qu'un worker arrêté ne retrouve jamais un arriéré à son retour |
+
+La tâche de nettoyage des exécutions abandonnées (`modules/executions/reaper.py`) :
+- Elle liste les tenants actifs (`deleted_at IS NULL`) via le rôle auth, puis traite chaque tenant avec une session `agentops_app` scopée au tenant par lot, avec le `lock_timeout` de 5 s et la relance sur deadlock qu'utilise l'ingestion.
+- Un lot sélectionne jusqu'à 500 ids d'exécutions sdk en RUNNING dont le `last_event_at` est plus ancien que maintenant moins `AGENTOPS_SDK_STALE_TIMEOUT_MIN`, les plus anciennes d'abord, avec `FOR UPDATE SKIP LOCKED`. Une ligne tenue par l'ingestion ou par une clôture est laissée pour le passage suivant, et la tâche ne l'attend jamais.
+- Un seul `UPDATE ... WHERE id = ANY(:ids)` reprend les conditions de tenant, d'origine, de statut et de seuil comme garde, et fixe `status = 'FAILED'`, `error_type = 'abandoned'`, `ended_at = last_event_at` et `duration_ms` de `started_at` à `last_event_at`, borné entre 0 et 2^31 - 1 comme pour une clôture.
+- Les lots se répètent jusqu'à ce que l'un d'eux renvoie moins de 500 lignes, avec au plus 20 tours par tenant et par passage. Au plafond, elle journalise `reaper_round_cap_hit`, et le reste attend la minute suivante.
+- Un tenant en erreur journalise `reaper_tenant_failed` avec son id et la seule classe de l'erreur, puis le passage continue avec le tenant suivant. Les tours déjà committés restent comptés. `executions_abandoned` (id du tenant et nombre) n'est journalisé que si le nombre dépasse 0. La tâche n'écrit aucune ligne d'audit, puisqu'il s'agit d'une action système sur un nombre de lignes potentiellement élevé.
+- Une clôture tardive d'une exécution nettoyée suit les règles terminales ci-dessous : FAILED une seconde fois ne fait rien, et COMPLETED reçoit un 409 `already_terminal`.
+
+Configuration (les deux paramètres sont côté serveur ; l'API n'a pas besoin du broker) :
+
+| Variable | Défaut | Signification |
+| - | - | - |
+| `AGENTOPS_CELERY_BROKER_URL` | non défini | URL du broker Redis, `redis://` ou `rediss://` uniquement. Obligatoire pour le worker et beat. Une valeur refusée n'est jamais reprise dans l'erreur. |
+| `AGENTOPS_SDK_STALE_TIMEOUT_MIN` | `30` | Minutes après le dernier événement au bout desquelles la tâche de nettoyage fait passer une exécution sdk RUNNING en échec, de 1 à 1440. |
+
+Pour les démarrer, depuis `backend/`, avec le même environnement que l'API plus l'URL du broker :
+
+```
+uv run celery -A agentops_server.worker.app worker
+uv run celery -A agentops_server.worker.app beat -s /path/to/writable/celerybeat-schedule
+```
+
+Le worker utilise le pool prefork par défaut de Celery, et sa bannière affiche le broker avec le mot de passe masqué. Lancez un seul processus beat : avec deux, chaque tâche partirait deux fois. Sans `-s`, beat écrit `celerybeat-schedule` dans son répertoire de travail, donc un système de fichiers racine en lecture seule demande `-s` avec un chemin accessible en écriture. Le dépôt ignore `celerybeat-schedule*`.
 
 ## 3. Modèle d'exécution et de traçage
 
@@ -158,14 +211,14 @@ PENDING ──▶ RUNNING ──▶ COMPLETED
 | sdk | (création) → RUNNING | élément de création de `POST /executions` ou `/ingest` ; `started_at` fourni par le client, sinon l'heure du serveur |
 | sdk | RUNNING → COMPLETED / FAILED | clôture (`/complete` ou un élément de clôture de `/ingest`) |
 | sdk | RUNNING → CANCELLED | `POST /executions/{id}/cancel`, par un membre (les clés d'API sont refusées) |
-| sdk | RUNNING → FAILED (`error_type = abandoned`) | tâche de nettoyage (reaper) : aucun nouveau span pendant `AGENTOPS_SDK_STALE_TIMEOUT_MIN` (30 par défaut) |
+| sdk | RUNNING → FAILED (`error_type = abandoned`) | tâche de nettoyage (reaper), toutes les 60 s : `last_event_at` plus ancien que `AGENTOPS_SDK_STALE_TIMEOUT_MIN` (30 par défaut) |
 | runtime | (création) → PENDING | `POST /workflows/{id}/runs` |
 | runtime | PENDING → RUNNING | worker, `UPDATE ... WHERE status = 'PENDING' RETURNING id` (sort si 0 ligne, donc une tâche relivrée ne s'exécute jamais deux fois) |
 | runtime | RUNNING → COMPLETED / FAILED | worker ; FAILED avec `error_type = deadline_exceeded` venant de `asyncio.timeout` ou de la tâche de nettoyage |
 | runtime | PENDING / RUNNING → CANCELLED | `POST /executions/{id}/cancel` ; le runner relit le statut avant chaque étape et s'arrête |
 | toutes | PENDING → remise en file | tâche de nettoyage, pour les exécutions runtime encore en PENDING après 5 min (mise en file perdue) |
 
-Les lignes sdk sont implémentées (Phase 2, étape 9), sauf la tâche de nettoyage, qui arrive avec le worker en Phase 3 en même temps que les lignes runtime.
+Les lignes sdk sont implémentées : les lignes de l'API en Phase 2 étape 9, et la tâche de nettoyage en Phase 3 étape 4 (voir [Worker](#worker)). Les lignes runtime et leurs tâches de nettoyage arriveront avec le moteur d'exécution, en Phase 3 étape 5.
 
 Les états terminaux sont définitifs. Chaque transition vers un état terminal est un `UPDATE ... WHERE status IN ('PENDING', 'RUNNING')` conditionnel, et le démarrage runtime utilise `WHERE status = 'PENDING'`. Rejouer la même transition terminale ne fait rien (idempotence) : une clôture avec le même statut, ou l'annulation d'une exécution déjà CANCELLED. Un autre statut terminal renvoie un 409 `already_terminal`. Les spans qui arrivent après la fin d'une exécution sont stockés, puisqu'ils ont bien eu lieu, et mettent à jour ses totaux, mais ne modifient jamais son statut.
 

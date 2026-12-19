@@ -6,7 +6,7 @@ AgentOps est une plateforme d'observabilité, d'évaluation et de fiabilité pou
 
 ## État
 
-La phase 1 (architecture) est approuvée. La phase 2 (fondations du backend) est terminée, en attente du point de contrôle de fin de phase. La phase 3 (observabilité et moteur d'exécution) a commencé : les prix des modèles, la recherche de coût, l'analytique et les fournisseurs LLM sont faits. Cette section ne liste que ce qui est implémenté et validé, et elle est mise à jour à la fin de chaque phase.
+La phase 1 (architecture) est approuvée. La phase 2 (fondations du backend) est terminée, en attente du point de contrôle de fin de phase. La phase 3 (observabilité et moteur d'exécution) a commencé : les prix des modèles, la recherche de coût, l'analytique, les fournisseurs LLM, ainsi que le worker Celery et la tâche de nettoyage des exécutions abandonnées sont faits. Cette section ne liste que ce qui est implémenté et validé, et elle est mise à jour à la fin de chaque phase.
 
 | Domaine | État |
 | - | - |
@@ -19,6 +19,7 @@ La phase 1 (architecture) est approuvée. La phase 2 (fondations du backend) est
 | Backend : prix des modèles et recherche de coût | Implémenté et testé (978 tests, 94 % de couverture) |
 | Backend : analytique | Implémenté et testé (1015 tests, 94 % de couverture) |
 | Backend : fournisseurs LLM (mock, compatible OpenAI, Anthropic) | Implémenté et testé (1244 tests, 95 % de couverture) |
+| Backend : worker Celery, beat et nettoyage des exécutions abandonnées | Implémenté et testé (1271 tests, 95 % de couverture) |
 | SDK, frontend, infra | Non démarré |
 
 ## Documentation

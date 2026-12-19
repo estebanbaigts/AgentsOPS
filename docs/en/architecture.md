@@ -116,7 +116,7 @@ backend/src/agentops_server/
     evaluations/
     alerts/
     demo/        deterministic simulation engine
-  worker/        celery app, task wrappers (thin: call services), beat schedule
+  worker/        celery app, asyncio bridge, task wrappers (thin: call services), beat schedule
   cli.py         operator commands (demo seed, key rotation)
   main.py        app factory, middleware, exception handlers
 ```
@@ -135,6 +135,59 @@ Rules:
 4. Per-principal rate limit (Redis).
 5. The tenant-scoped DB session sets `app.tenant_id` with `set_config(..., true)` at the start of every transaction (SQLAlchemy `after_begin` hook, bound parameters), so RLS applies even when a service commits several times. Connections are reset on return to the pool.
 6. The service executes. One exception handler maps domain errors to RFC 7807 problem responses.
+
+### Worker
+
+The worker exists since Phase 3 step 4 (`backend/src/agentops_server/worker/`, Celery 5.7 with the Redis transport). It runs one scheduled job so far, the abandoned execution reaper.
+
+`create_celery(settings)` in `worker/app.py` builds the app. The module attribute `app` is built on first access, so `-A agentops_server.worker.app` works and importing the module needs no settings. Without `AGENTOPS_CELERY_BROKER_URL`, the worker and beat stop at startup with `RuntimeError: AGENTOPS_CELERY_BROKER_URL is not set: the worker needs a broker`. The Celery settings:
+
+| Setting | Value | Effect |
+| - | - | - |
+| `result_backend`, `task_ignore_result` | `None`, `True` | No result is stored, so no return value reaches Redis. |
+| `task_serializer`, `result_serializer`, `accept_content` | `json`, `json`, `["json"]` | Pickle and every other format are refused. |
+| `task_acks_late`, `task_reject_on_worker_lost` | `True`, `True` | A message is acknowledged after its task runs, and goes back to the queue when the worker process dies. |
+| `worker_prefetch_multiplier` | `1` | Each worker process reserves one message at a time. |
+| `broker_connection_retry_on_startup` | `True` | The worker retries the broker at startup instead of exiting. |
+| `worker_hijack_root_logger` | `False` | Celery leaves the root logger to `core/logging`. |
+| `timezone`, `enable_utc` | `UTC`, `True` | Schedules run in UTC. |
+| `imports` | `agentops_server.worker.app` | On macOS, billiard starts pool children as fresh interpreters, and this import gives them the logging receiver and the tasks. Linux fork children inherit both anyway. |
+
+A receiver on `signals.setup_logging` calls `configure_worker_logging`, which runs `configure_logging` and adds the `hide_task_data` filter, so Celery never installs its own handlers and every Celery record goes through the same redaction as the API. That filter lives in `worker/app.py`, so the API process never imports Celery. It keeps task arguments, results and rejected message contents out of the logs ([security-model.md](security-model.md#logging-and-audit) has the details).
+
+The bridge, `run(coro_factory, *, llm=False)` in `worker/bridge.py`, gives each task a fresh event loop through `asyncio.run`. Inside it, the coroutine reads `get_settings()`, opens a `Database` with `NullPool`, builds the LLM registry only when `llm=True`, and passes them to the task as a frozen `Resources(settings, db, llm)`. In `finally` it closes the registry, then disposes the engines. Engines and HTTP clients bind to the loop that opened them, so nothing outlives a run. `Database` takes an optional `poolclass`, and the API keeps its pooled engines. A test runs two eager tasks back to back in one process and fails on any "different loop", unclosed, never awaited or destroyed warning. Another checks that both engines use `NullPool`, that both runs dispose their `Database`, and that the registry is built only on request and closed afterwards.
+
+Tasks live in `worker/tasks.py`. Celery ships no types, so mypy treats it as `Any` (one override in `pyproject.toml`), and tasks are registered with the call form `shared_task(name=...)(fn)`, because strict mypy rejects an untyped decorator. The only task is `agentops.reap_abandoned_executions`. It takes no arguments and returns the number of executions it failed.
+
+The beat schedule is in `worker/schedule.py`:
+
+| Entry | Task | Every | Options |
+| - | - | - | - |
+| `reap-abandoned-executions` | `agentops.reap_abandoned_executions` | 60 s | `expires` 50 s, so a worker that was stopped never comes back to a backlog |
+
+The abandoned execution reaper (`modules/executions/reaper.py`):
+- It lists live tenants (`deleted_at IS NULL`) through the auth role, then works on each tenant in one `agentops_app` tenant session per batch, with the 5 s `lock_timeout` and the deadlock retry that ingestion uses.
+- A batch selects up to 500 ids of sdk executions that are RUNNING with `last_event_at` older than now minus `AGENTOPS_SDK_STALE_TIMEOUT_MIN`, oldest first, with `FOR UPDATE SKIP LOCKED`. A row that ingestion or a completion holds is left for the next run, and the reaper never waits on it.
+- One `UPDATE ... WHERE id = ANY(:ids)` repeats the tenant, origin, status and cutoff conditions as a guard, and sets `status = 'FAILED'`, `error_type = 'abandoned'`, `ended_at = last_event_at` and `duration_ms` from `started_at` to `last_event_at`, clamped to 0 to 2^31 - 1 like a completion.
+- Batches repeat until one returns fewer than 500 rows, for at most 20 rounds per tenant and run. At the cap it logs `reaper_round_cap_hit`, and the rest waits for the next minute.
+- A failing tenant logs `reaper_tenant_failed` with its id and the error class only, and the run goes on with the next tenant. Rounds that already committed still count. `executions_abandoned` (tenant id and count) is logged only when the count is above 0. The reaper writes no audit row, since it is a system action over possibly many rows.
+- A late completion of a reaped execution follows the terminal rules below: FAILED again is a no-op, and COMPLETED gets 409 `already_terminal`.
+
+Configuration (both settings are server side; the API does not need the broker):
+
+| Variable | Default | Meaning |
+| - | - | - |
+| `AGENTOPS_CELERY_BROKER_URL` | unset | Redis broker URL, `redis://` or `rediss://` only. Required by the worker and beat. A refused value is never echoed in the error. |
+| `AGENTOPS_SDK_STALE_TIMEOUT_MIN` | `30` | Minutes after the last event before the reaper fails a RUNNING sdk execution, from 1 to 1440. |
+
+To start them, from `backend/` with the same environment as the API plus the broker URL:
+
+```
+uv run celery -A agentops_server.worker.app worker
+uv run celery -A agentops_server.worker.app beat -s /path/to/writable/celerybeat-schedule
+```
+
+The worker uses Celery's default prefork pool, and its banner shows the broker with the password masked. Run a single beat process, since two would send every task twice. Without `-s`, beat writes `celerybeat-schedule` in its working directory, so a read-only root filesystem needs `-s` with a writable path. The repository ignores `celerybeat-schedule*`.
 
 ## 3. Execution and tracing model
 
@@ -158,14 +211,14 @@ PENDING ──▶ RUNNING ──▶ COMPLETED
 | sdk | (create) → RUNNING | `POST /executions` or `/ingest` create item; `started_at` from the client, server time otherwise |
 | sdk | RUNNING → COMPLETED / FAILED | completion (`/complete` or an `/ingest` completion item) |
 | sdk | RUNNING → CANCELLED | `POST /executions/{id}/cancel`, by a member (API keys are refused) |
-| sdk | RUNNING → FAILED (`error_type = abandoned`) | reaper: no new span for `AGENTOPS_SDK_STALE_TIMEOUT_MIN` (default 30) |
+| sdk | RUNNING → FAILED (`error_type = abandoned`) | reaper, every 60 s: `last_event_at` older than `AGENTOPS_SDK_STALE_TIMEOUT_MIN` (default 30) |
 | runtime | (create) → PENDING | `POST /workflows/{id}/runs` |
 | runtime | PENDING → RUNNING | worker, `UPDATE ... WHERE status = 'PENDING' RETURNING id` (exits if 0 rows, so redelivered tasks never run twice) |
 | runtime | RUNNING → COMPLETED / FAILED | worker; FAILED with `error_type = deadline_exceeded` from `asyncio.timeout` or from the reaper |
 | runtime | PENDING / RUNNING → CANCELLED | `POST /executions/{id}/cancel`; the runner re-reads status before each step and stops |
 | any | PENDING → re-enqueued | reaper, for runtime executions still PENDING after 5 min (lost enqueue) |
 
-The sdk rows are implemented (Phase 2, step 9), except the reaper, which comes with the worker in Phase 3 along with the runtime rows.
+The sdk rows are implemented: the API rows in Phase 2 step 9, and the reaper in Phase 3 step 4 (see [Worker](#worker)). The runtime rows and their reapers come with the runtime, in Phase 3 step 5.
 
 Terminal states are final. Every transition to a terminal state is a conditional `UPDATE ... WHERE status IN ('PENDING', 'RUNNING')`, and the runtime start uses `WHERE status = 'PENDING'`. Repeating the same terminal transition is an idempotent no-op: a completion with the same status, or a cancel of a CANCELLED execution. A different terminal status returns 409 `already_terminal`. Late spans for a terminal execution are stored, since they happened, and they update its totals, but they never change its status.
 
