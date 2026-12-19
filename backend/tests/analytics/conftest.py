@@ -15,7 +15,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection
 
 from agentops_server.core.ids import uuid7
-from tests.conftest import FakeClock
+from tests.conftest import FakeClock, insert_workflow
 from tests.executions.conftest import ingest_key, read_key  # noqa: F401
 from tests.tenants.conftest import Member, add_member, owner  # noqa: F401
 
@@ -82,7 +82,9 @@ async def insert_execution(
         **fields,
     }
     values["total_tokens"] = values["input_tokens"] + values["output_tokens"]
-    values["workflow_id"] = uuid7() if values["origin"] == "runtime" else None
+    values["workflow_id"] = (
+        await insert_workflow(admin, tenant_id, agent_id) if values["origin"] == "runtime" else None
+    )
     await admin.execute(
         text(
             "INSERT INTO executions (id, tenant_id, agent_id, workflow_id, trace_id, origin,"

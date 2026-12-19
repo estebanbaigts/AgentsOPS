@@ -26,6 +26,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_en
 
 from agentops_server.core.clock import utc_now
 from agentops_server.core.config import Settings
+from agentops_server.core.ids import uuid7
 from agentops_server.db.database import Database
 from agentops_server.main import create_app
 
@@ -222,3 +223,16 @@ async def wait_for_lock_waiter(admin: AsyncConnection, count: int = 1) -> None:
             return
         await asyncio.sleep(0.02)
     raise AssertionError("no session ever waited on a lock")
+
+
+async def insert_workflow(admin: AsyncConnection, tenant_id: object, agent_id: object) -> object:
+    """A bare workflow row, for runtime executions that tests insert directly."""
+    workflow_id = uuid7()
+    await admin.execute(
+        text(
+            "INSERT INTO workflows (id, tenant_id, agent_id, name, version, definition)"
+            " VALUES (:id, :t, :a, :name, 1, '{}')"
+        ),
+        {"id": workflow_id, "t": tenant_id, "a": agent_id, "name": str(workflow_id)},
+    )
+    return workflow_id

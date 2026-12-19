@@ -68,6 +68,9 @@ EXPECTED: dict[Endpoint, tuple[str | None, str | None]] = {
     ("GET", "/api/v1/analytics/costs"): ("viewer", "read"),
     ("GET", "/api/v1/analytics/latency"): ("viewer", "read"),
     ("GET", "/api/v1/analytics/llm"): ("viewer", "read"),
+    ("POST", "/api/v1/agents/{agent_id}/workflows"): ("member", None),
+    ("GET", "/api/v1/agents/{agent_id}/workflows"): ("viewer", "read"),
+    ("GET", "/api/v1/workflows/{workflow_id}"): ("viewer", "read"),
 }
 
 

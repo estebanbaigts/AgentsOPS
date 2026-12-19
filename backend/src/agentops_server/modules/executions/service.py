@@ -160,7 +160,7 @@ def clean(
     return truncate_json(result.value, separators=separators)[0]
 
 
-def _keys(value: object) -> list[str]:
+def object_keys(value: object) -> list[str]:
     """Every object key, those of JSON held in strings included: redaction never scans keys."""
     found: list[str] = []
     stack = [value]
@@ -182,7 +182,7 @@ def _keys(value: object) -> list[str]:
 def require_plain(redaction: RedactionConfig, *texts: str | None) -> None:
     """Names, error types and keys are stored as plaintext, so a secret in one is refused."""
     plain = [text for text in texts if text is not None]
-    if redact([*plain, *_keys(plain)], redaction).counts:
+    if redact([*plain, *object_keys(plain)], redaction).counts:
         raise ValidationFailedError("names, error types and keys must not contain secrets")
 
 
@@ -190,7 +190,7 @@ def clean_object(
     value: dict[str, Any], redaction: RedactionConfig, counts: dict[str, int] | None = None
 ) -> dict[str, Any]:
     """metadata and attributes stay queryable plaintext jsonb, which refuses NUL."""
-    require_plain(redaction, *_keys(value))
+    require_plain(redaction, *object_keys(value))
     cleaned = cast(dict[str, Any], clean(value, redaction, counts, JSONB_SPACING))
     if _has_nul(cleaned):
         raise ValidationFailedError("metadata and attributes must not contain NUL")

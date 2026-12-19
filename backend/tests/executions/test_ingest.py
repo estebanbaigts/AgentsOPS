@@ -14,7 +14,7 @@ from agentops_server.modules.executions import ingest as ingest_module
 from agentops_server.modules.executions import service as service_module
 from agentops_server.security.redaction import MARKER, MAX_FIELD_BYTES
 from tests.agents.conftest import AGENTS
-from tests.conftest import FakeClock, new_client
+from tests.conftest import FakeClock, insert_workflow, new_client
 from tests.executions.conftest import (
     EXECUTIONS,
     INGEST,
@@ -303,7 +303,11 @@ async def test_server_origins_refuse_events(
             "id": (execution_id := uuid7()),
             "t": owner.tenant_id,
             "a": created["agent_id"],
-            "w": uuid7() if origin == "runtime" else None,
+            "w": (
+                await insert_workflow(admin, owner.tenant_id, created["agent_id"])
+                if origin == "runtime"
+                else None
+            ),
             "trace": trace,
             "o": origin,
         },

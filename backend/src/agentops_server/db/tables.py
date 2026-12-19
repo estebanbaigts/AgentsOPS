@@ -146,6 +146,19 @@ agents = Table(
     Column("updated_at", DateTime(timezone=True), nullable=False),
 )
 
+workflows = Table(
+    "workflows",
+    metadata,
+    Column("id", Uuid, primary_key=True),
+    Column("tenant_id", Uuid, ForeignKey("tenants.id"), nullable=False),
+    Column("agent_id", Uuid, nullable=False),
+    Column("name", Text, nullable=False),
+    Column("version", Integer, nullable=False),
+    Column("definition", JSONB, nullable=False),
+    Column("created_by", Uuid, ForeignKey("users.id")),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+)
+
 tenant_data_keys = Table(
     "tenant_data_keys",
     metadata,

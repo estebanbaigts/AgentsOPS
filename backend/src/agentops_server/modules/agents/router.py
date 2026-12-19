@@ -1,6 +1,6 @@
 """HTTP layer for /agents: viewers and read keys list and read, members change."""
 
-from typing import Annotated, Any, Final, Literal, Self
+from typing import Annotated, Any, Literal, Self
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query
@@ -14,7 +14,7 @@ from pydantic import (
 )
 
 from agentops_server.core.pagination import DEFAULT_LIMIT, Cursor, Limit, page
-from agentops_server.core.text import PRINTABLE, Name
+from agentops_server.core.text import MULTILINE_PRINTABLE, PRINTABLE, Name
 from agentops_server.modules.agents import service
 from agentops_server.modules.context import Ctx
 from agentops_server.security.principal import Authorize, Principal
@@ -22,10 +22,6 @@ from agentops_server.security.principal import Authorize, Principal
 Viewer = Annotated[Principal, Depends(Authorize(min_role="viewer", scope="read"))]
 Member = Annotated[Principal, Depends(Authorize(min_role="member"))]
 
-# PRINTABLE with tab, line feed and carriage return allowed.
-MULTILINE_PRINTABLE: Final = (
-    r"^[^\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]*$"
-)
 Description = Annotated[str, StringConstraints(max_length=2000, pattern=MULTILINE_PRINTABLE)]
 # Canonical gen_ai.system values such as openai, anthropic or azure.openai.
 # Normalised first: pydantic checks the pattern before its own to_lower.

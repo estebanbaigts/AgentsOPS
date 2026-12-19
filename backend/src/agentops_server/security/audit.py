@@ -45,6 +45,7 @@ class AuditAction(StrEnum):
     AGENT_ACTIVATED = "agent.activated"
     AGENT_DEACTIVATED = "agent.deactivated"
     EXECUTION_DELETED = "execution.deleted"
+    WORKFLOW_CREATED = "workflow.created"
 
 
 def inet_or_none(ip: str | None) -> str | None:

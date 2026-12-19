@@ -16,6 +16,7 @@ from agentops_server.core.clock import utc_now
 from agentops_server.core.ids import uuid7
 from agentops_server.db.database import Database
 from agentops_server.modules.executions import reaper
+from tests.conftest import insert_workflow
 from tests.executions.conftest import EXECUTIONS, start
 
 TIMEOUT_MIN = 30
@@ -60,7 +61,7 @@ async def _execution(
             "id": execution_id,
             "t": tenant[0],
             "a": tenant[1],
-            "w": uuid7() if origin == "runtime" else None,
+            "w": await insert_workflow(admin, *tenant) if origin == "runtime" else None,
             "trace": uuid7().hex,
             "origin": origin,
             "status": status,
