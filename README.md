@@ -6,7 +6,7 @@ AgentOps est une plateforme d'observabilité, d'évaluation et de fiabilité pou
 
 ## État
 
-La phase 1 (architecture) est approuvée. La phase 2 (fondations du backend) est terminée, en attente du point de contrôle de fin de phase. La phase 3 (observabilité et moteur d'exécution) a commencé : les prix des modèles, la recherche de coût, l'analytique, les fournisseurs LLM, le worker Celery et la tâche de nettoyage des exécutions abandonnées, ainsi que les définitions de workflows (étape 5a du moteur d'exécution) sont faits. Cette section ne liste que ce qui est implémenté et validé, et elle est mise à jour à la fin de chaque phase.
+La phase 1 (architecture) est approuvée. La phase 2 (fondations du backend) est terminée, en attente du point de contrôle de fin de phase. La phase 3 (observabilité et moteur d'exécution) est terminée, elle aussi en attente du point de contrôle de fin de phase : les prix des modèles, la recherche de coût, l'analytique, les fournisseurs LLM, le worker Celery avec la tâche de nettoyage des exécutions abandonnées et le moteur d'exécution (les définitions de workflows, puis les lancements avec leurs quotas et leurs tâches de nettoyage) sont faits, et le jalon de sécurité 5 est validé. La phase 4, le SDK Python, vient ensuite. Cette section ne liste que ce qui est implémenté et validé, et elle est mise à jour à la fin de chaque phase.
 
 | Domaine | État |
 | - | - |
@@ -20,7 +20,8 @@ La phase 1 (architecture) est approuvée. La phase 2 (fondations du backend) est
 | Backend : analytique | Implémenté et testé (1015 tests, 94 % de couverture) |
 | Backend : fournisseurs LLM (mock, compatible OpenAI, Anthropic) | Implémenté et testé (1244 tests, 95 % de couverture) |
 | Backend : worker Celery, beat et nettoyage des exécutions abandonnées | Implémenté et testé (1271 tests, 95 % de couverture) |
-| Backend : définitions de workflows du moteur d'exécution (étape 5a ; les lancements arrivent à l'étape 5b) | Implémenté et testé (1442 tests, 95 % de couverture) |
+| Backend : définitions de workflows du moteur d'exécution (étape 5a) | Implémenté et testé (1442 tests, 95 % de couverture) |
+| Backend : lancements de workflows, runner, quotas et nettoyage du moteur d'exécution (étape 5b) | Implémenté et testé (1544 tests, 95 % de couverture) |
 | SDK, frontend, infra | Non démarré |
 
 ## Documentation

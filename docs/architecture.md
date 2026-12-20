@@ -111,7 +111,8 @@ backend/src/agentops_server/
     agents/
     executions/  exécutions + spans (traces), ingestion
     llm/         abstraction des fournisseurs + tarifs
-    runtime/     définitions de workflows, runner (timeouts, nouvelles tentatives, annulation)
+    runtime/     définitions de workflows, lancements, runner (timeouts, nouvelles tentatives, annulation),
+                 quotas, file des lancements, tâches de nettoyage du runtime
     analytics/
     evaluations/
     alerts/
@@ -138,7 +139,7 @@ Règles :
 
 ### Worker
 
-Le worker existe depuis l'étape 4 de la Phase 3 (`backend/src/agentops_server/worker/`, Celery 5.7 avec le transport Redis). Pour l'instant, il ne lance qu'une tâche planifiée : la tâche de nettoyage des exécutions abandonnées.
+Le worker existe depuis l'étape 4 de la Phase 3 (`backend/src/agentops_server/worker/`, Celery 5.7 avec le transport Redis). Il exécute les lancements de workflows que l'API met en file, ainsi que deux tâches planifiées : la tâche de nettoyage des exécutions abandonnées et, depuis l'étape 5b, celle du runtime.
 
 `create_celery(settings)`, dans `worker/app.py`, construit l'app. L'attribut de module `app` n'est construit qu'au premier accès : `-A agentops_server.worker.app` fonctionne, et importer le module ne demande aucun paramètre. Sans `AGENTOPS_CELERY_BROKER_URL`, le worker et beat s'arrêtent au démarrage avec `RuntimeError: AGENTOPS_CELERY_BROKER_URL is not set: the worker needs a broker`. Les paramètres Celery :
 
@@ -157,13 +158,22 @@ Un receiver sur `signals.setup_logging` appelle `configure_worker_logging`, qui 
 
 Le pont, `run(coro_factory, *, llm=False)` dans `worker/bridge.py`, donne à chaque tâche une boucle d'événements neuve via `asyncio.run`. Dans cette boucle, la coroutine lit `get_settings()`, ouvre une `Database` avec `NullPool`, ne construit le registre LLM que si `llm=True`, et passe le tout à la tâche dans un `Resources(settings, db, llm)` gelé. Dans le `finally`, elle ferme le registre puis libère les engines. Les engines et les clients HTTP sont liés à la boucle qui les a ouverts, donc rien ne survit à une exécution. `Database` accepte un `poolclass` facultatif, et l'API garde ses engines avec pool. Un test lance deux tâches eager à la suite dans le même processus et échoue sur tout avertissement "different loop", de ressource non fermée, de coroutine jamais attendue ou d'objet détruit. Un autre vérifie que les deux engines utilisent `NullPool`, que les deux exécutions libèrent leur `Database`, et que le registre n'est construit qu'à la demande puis fermé ensuite.
 
-Les tâches sont dans `worker/tasks.py`. Celery ne fournit pas de types, donc mypy le traite comme `Any` (une seule surcharge dans `pyproject.toml`), et les tâches sont enregistrées avec la forme d'appel `shared_task(name=...)(fn)`, parce que mypy en mode strict refuse un décorateur non typé. La seule tâche est `agentops.reap_abandoned_executions`. Elle ne prend aucun argument et renvoie le nombre d'exécutions qu'elle a passées en échec.
+Les tâches sont dans `worker/tasks.py`. Celery ne fournit pas de types, donc mypy le traite comme `Any` (une seule surcharge dans `pyproject.toml`), et les tâches sont enregistrées avec la forme d'appel `shared_task(name=...)(fn)`, parce que mypy en mode strict refuse un décorateur non typé. Il y a trois tâches :
+
+| Tâche | Arguments | Rôle |
+| - | - | - |
+| `agentops.reap_abandoned_executions` | aucun | Lance la tâche de nettoyage des exécutions abandonnées et renvoie le nombre d'exécutions passées en échec. |
+| `agentops.run_workflow` | `tenant_id`, `execution_id` (chaînes) | Appelle `run_execution` via le pont avec `llm=True`, donc chaque lancement a son propre registre de fournisseurs (voir [Lancements](#lancements)). |
+| `agentops.reap_runtime` | aucun | Une tâche liée (bound) qui lance la tâche de nettoyage du runtime et renvoie `[resent, failed]`. Elle envoie ses messages par son propre `task.app`, donc le worker ne construit pas de second producteur. |
 
 Le planning beat est dans `worker/schedule.py` :
 
 | Entrée | Tâche | Fréquence | Options |
 | - | - | - | - |
 | `reap-abandoned-executions` | `agentops.reap_abandoned_executions` | 60 s | `expires` 50 s, pour qu'un worker arrêté ne retrouve jamais un arriéré à son retour |
+| `reap-runtime-executions` | `agentops.reap_runtime` | 60 s | `expires` 50 s, pour la même raison |
+
+L'API envoie les messages de lancement avec son propre producteur, dans `modules/runtime/queue.py`. `build_producer` construit une app Celery minimale avec l'URL du broker, le sérialiseur JSON, `accept_content` `["json"]`, sans backend de résultats et avec `task_ignore_result`. `get_producer` la construit au premier lancement et la garde dans `app.state.run_producer`, et le lifespan la ferme à l'arrêt avec `close_producer`. Celery n'est importé qu'à ce premier lancement, et l'API n'importe jamais `worker/` : `create_celery`, le receiver de logs et le filtre `hide_task_data` restent dans le worker. `enqueue` envoie `agentops.run_workflow` par son nom avec `send_task` dans un thread (`asyncio.to_thread`), pour que la publication ne bloque pas la boucle d'événements.
 
 La tâche de nettoyage des exécutions abandonnées (`modules/executions/reaper.py`) :
 - Elle liste les tenants actifs (`deleted_at IS NULL`) via le rôle auth, puis traite chaque tenant avec une session `agentops_app` scopée au tenant par lot, avec le `lock_timeout` de 5 s et la relance sur deadlock qu'utilise l'ingestion.
@@ -173,11 +183,17 @@ La tâche de nettoyage des exécutions abandonnées (`modules/executions/reaper.
 - Un tenant en erreur journalise `reaper_tenant_failed` avec son id et la seule classe de l'erreur, puis le passage continue avec le tenant suivant. Les tours déjà committés restent comptés. `executions_abandoned` (id du tenant et nombre) n'est journalisé que si le nombre dépasse 0. La tâche n'écrit aucune ligne d'audit, puisqu'il s'agit d'une action système sur un nombre de lignes potentiellement élevé.
 - Une clôture tardive d'une exécution nettoyée suit les règles terminales ci-dessous : FAILED une seconde fois ne fait rien, et COMPLETED reçoit un 409 `already_terminal`.
 
-Configuration (les deux paramètres sont côté serveur ; l'API n'a pas besoin du broker) :
+La tâche de nettoyage du runtime (`modules/runtime/reaper.py`) a la même forme : les tenants actifs via le rôle auth, des lots de 500 ids au plus par session scopée au tenant avec le `lock_timeout` de 5 s, la relance sur deadlock et `FOR UPDATE SKIP LOCKED`, au plus 20 tours par tenant et par passage, et `reaper_tenant_failed` (id du tenant et classe de l'erreur) quand un tenant échoue. Pour chaque tenant, elle lance deux lots, dans cet ordre :
+- Le lot d'échec prend les exécutions runtime en RUNNING au delà de `started_at + deadline_s + 60 s` (`DEADLINE_GRACE_S`), et les exécutions runtime encore en PENDING plus d'une heure après `created_at` (`PENDING_MAX_AGE`). Un `UPDATE` conditionnel reprend ces conditions et fixe `status = 'FAILED'`, `ended_at` à maintenant, `duration_ms` et `error_type` : `deadline_exceeded` pour une ligne RUNNING, `not_started` pour une ligne PENDING, dont le `started_at` reste null. La tâche n'a pas le chiffreur du tenant, donc elle n'écrit pas de `error_message_enc`. Elle journalise `runtime_deadlines_exceeded` avec le nombre.
+- Le lot de renvoi prend les exécutions runtime encore en PENDING, créées il y a plus de 5 min (`PENDING_AFTER`) et dont le `last_event_at` a lui aussi plus de 5 min. Sur une ligne PENDING, `last_event_at` contient l'heure de la dernière mise en file. Le lot le passe à maintenant avec un `UPDATE` conditionnel, committe, puis renvoie `agentops.run_workflow` pour chaque ligne marquée. Comme le marquage précède l'envoi, une panne du broker ne peut pas se transformer en avalanche de messages : une ligne reçoit au plus un message toutes les 5 minutes. Elle journalise `runtime_executions_resent` avec le nombre.
+- Le lot d'échec passe en premier, donc une ligne au delà de `PENDING_MAX_AGE` échoue sans recevoir un dernier message. Une ligne PENDING reçoit ainsi environ 12 messages au plus avant d'échouer en `not_started`, et sa place dans le quota de concurrence se libère.
+- Les messages de lancement (`agentops.run_workflow`) n'ont pas d'`expires`, contrairement aux entrées du planning beat. Si l'arriéré de la file durait plus longtemps que l'expiration, chaque message expirerait avant qu'un worker ne l'atteigne, et les lancements ne démarreraient jamais.
+
+Configuration (les deux paramètres sont côté serveur) :
 
 | Variable | Défaut | Signification |
 | - | - | - |
-| `AGENTOPS_CELERY_BROKER_URL` | non défini | URL du broker Redis, `redis://` ou `rediss://` uniquement. Obligatoire pour le worker et beat. Une valeur refusée n'est jamais reprise dans l'erreur. |
+| `AGENTOPS_CELERY_BROKER_URL` | non défini | URL du broker Redis, `redis://` ou `rediss://` uniquement. Obligatoire pour le worker et beat. L'API n'en a besoin que pour `POST /workflows/{id}/runs`, qui répond 503 `runtime_unavailable` sans elle. Une valeur refusée n'est jamais reprise dans l'erreur. |
 | `AGENTOPS_SDK_STALE_TIMEOUT_MIN` | `30` | Minutes après le dernier événement au bout desquelles la tâche de nettoyage fait passer une exécution sdk RUNNING en échec, de 1 à 1440. |
 
 Pour les démarrer, depuis `backend/`, avec le même environnement que l'API plus l'URL du broker :
@@ -203,6 +219,7 @@ Le worker utilise le pool prefork par défaut de Celery, et sa bannière affiche
 PENDING ──▶ RUNNING ──▶ COMPLETED
    │           ├──────▶ FAILED      (erreur, timeout, tentatives épuisées, abandon)
    │           └──────▶ CANCELLED
+   ├────────────────────▶ FAILED      (not_started)
    └────────────────────▶ CANCELLED
 ```
 
@@ -212,15 +229,16 @@ PENDING ──▶ RUNNING ──▶ COMPLETED
 | sdk | RUNNING → COMPLETED / FAILED | clôture (`/complete` ou un élément de clôture de `/ingest`) |
 | sdk | RUNNING → CANCELLED | `POST /executions/{id}/cancel`, par un membre (les clés d'API sont refusées) |
 | sdk | RUNNING → FAILED (`error_type = abandoned`) | tâche de nettoyage (reaper), toutes les 60 s : `last_event_at` plus ancien que `AGENTOPS_SDK_STALE_TIMEOUT_MIN` (30 par défaut) |
-| runtime | (création) → PENDING | `POST /workflows/{id}/runs` |
-| runtime | PENDING → RUNNING | worker, `UPDATE ... WHERE status = 'PENDING' RETURNING id` (sort si 0 ligne, donc une tâche relivrée ne s'exécute jamais deux fois) |
-| runtime | RUNNING → COMPLETED / FAILED | worker ; FAILED avec `error_type = deadline_exceeded` venant de `asyncio.timeout` ou de la tâche de nettoyage |
-| runtime | PENDING / RUNNING → CANCELLED | `POST /executions/{id}/cancel` ; le runner relit le statut avant chaque étape et s'arrête |
-| toutes | PENDING → remise en file | tâche de nettoyage, pour les exécutions runtime encore en PENDING après 5 min (mise en file perdue) |
+| runtime | (création) → PENDING | `POST /workflows/{id}/runs`, après la vérification des quotas |
+| runtime | PENDING → RUNNING | worker, `UPDATE ... WHERE status = 'PENDING' RETURNING id`, qui exige aussi un tenant actif (sort si 0 ligne, donc une tâche relivrée ne s'exécute jamais deux fois) |
+| runtime | RUNNING → COMPLETED / FAILED | worker, avec `UPDATE ... WHERE status = 'RUNNING'` ; FAILED avec `error_type = deadline_exceeded` venant de `asyncio.timeout`, ou de la tâche de nettoyage du runtime une fois `started_at + deadline_s + 60 s` dépassé |
+| runtime | PENDING / RUNNING → CANCELLED | `POST /executions/{id}/cancel` ; le runner relit le statut avant chaque étape, chaque branche et chaque nouvelle tentative, et s'arrête |
+| runtime | PENDING → remise en file | tâche de nettoyage du runtime, pour les exécutions encore en PENDING dont la dernière mise en file date de plus de 5 min (mise en file perdue) |
+| runtime | PENDING → FAILED (`error_type = not_started`) | tâche de nettoyage du runtime, pour les exécutions encore en PENDING une heure après leur création |
 
-Les lignes sdk sont implémentées : les lignes de l'API en Phase 2 étape 9, et la tâche de nettoyage en Phase 3 étape 4 (voir [Worker](#worker)). Les lignes runtime et leurs tâches de nettoyage arriveront avec le runner, en Phase 3 étape 5b.
+Les lignes sdk sont implémentées : les lignes de l'API en Phase 2 étape 9, et la tâche de nettoyage en Phase 3 étape 4 (voir [Worker](#worker)). Les lignes runtime et la tâche de nettoyage du runtime sont arrivées avec le runner, en Phase 3 étape 5b.
 
-Les états terminaux sont définitifs. Chaque transition vers un état terminal est un `UPDATE ... WHERE status IN ('PENDING', 'RUNNING')` conditionnel, et le démarrage runtime utilise `WHERE status = 'PENDING'`. Rejouer la même transition terminale ne fait rien (idempotence) : une clôture avec le même statut, ou l'annulation d'une exécution déjà CANCELLED. Un autre statut terminal renvoie un 409 `already_terminal`. Les spans qui arrivent après la fin d'une exécution sont stockés, puisqu'ils ont bien eu lieu, et mettent à jour ses totaux, mais ne modifient jamais son statut.
+Les états terminaux sont définitifs. Chaque transition vers un état terminal est un `UPDATE ... WHERE status IN ('PENDING', 'RUNNING')` conditionnel, ou plus étroit : le démarrage runtime utilise `WHERE status = 'PENDING'`, et chaque écriture terminale du runner utilise `WHERE status = 'RUNNING'`, donc une annulation ou une tâche de nettoyage arrivée en premier l'emporte toujours. Rejouer la même transition terminale ne fait rien (idempotence) : une clôture avec le même statut, ou l'annulation d'une exécution déjà CANCELLED. Un autre statut terminal renvoie un 409 `already_terminal`. Les spans qui arrivent après la fin d'une exécution sont stockés, puisqu'ils ont bien eu lieu, et mettent à jour ses totaux, mais ne modifient jamais son statut.
 
 ### Sémantique de l'ingestion
 
@@ -236,7 +254,7 @@ Le contrat complet se trouve dans [api-contract.md](api-contract.md#ingestion). 
 
 ### Moteur d'exécution (runtime) côté serveur
 
-Le moteur d'exécution n'exécute que des workflows déclaratifs. L'étape 5a de la Phase 3 livre les définitions : la table `workflows`, le schéma v1 dans `modules/runtime/definition.py` et les routes qui créent et lisent les versions (voir [api-contract.md](api-contract.md#moteur-dexécution-runtime)). Les lancements, le runner, les quotas et les tâches de nettoyage du runtime arrivent à l'étape 5b.
+Le moteur d'exécution n'exécute que des workflows déclaratifs. L'étape 5a de la Phase 3 livre les définitions : la table `workflows`, le schéma v1 dans `modules/runtime/definition.py` et les routes qui créent et lisent les versions (voir [api-contract.md](api-contract.md#moteur-dexécution-runtime)). L'étape 5b a ajouté les lancements : la route de lancement, le runner dans `modules/runtime/runner.py`, les quotas et la tâche de nettoyage du runtime ([Worker](#worker)).
 
 Pydantic valide une définition une seule fois, à la création de sa version, et cette version est ensuite immuable :
 
@@ -270,23 +288,91 @@ Pydantic valide une définition une seule fois, à la création de sa version, e
   - `branch` : `if` (un `path`, et un `equals` qui est une chaîne de 4096 caractères au plus, un entier, un booléen ou null), `then` et `else`.
 - `retry` a `max_attempts` (1 à 5, 1 par défaut), `backoff_s` (0 à 30, 1.0 par défaut) et `on`, un sous-ensemble sans doublon de `rate_limited`, `timeout` et `provider_error` (les trois par défaut).
 - `prompt_template`, `system_template` et les arguments d'outil utilisent `string.Template` avec des noms pointés. Il n'y a ni langage d'expressions ni `eval`. `$query` ou `${input.query}` lit une propriété de l'entrée, `${steps.plan.output}` lit ce qu'une étape précédente a renvoyé, et `$$` écrit un `$` littéral. Chaque segment de chemin après le premier commence par une lettre ou un chiffre, donc un chemin ne peut pas désigner un attribut dunder. Les entrées sont des scalaires : un chemin sous l'une d'elles, comme `$query.first`, est refusé.
-- Les références sont résolues à la création. Un template ou un chemin de branche qui désigne une entrée inconnue, ou une étape qui ne vient pas plus tôt dans la liste, reçoit un 422. Le `then` et le `else` d'une branche doivent désigner des étapes placées après elle. Les branches ne sautent qu'en avant, donc chaque lancement se termine.
+- Les références sont résolues à la création. Un template ou un chemin de branche qui désigne une entrée inconnue, ou une étape qui ne vient pas plus tôt dans la liste, reçoit un 422. Un chemin d'étape doit continuer par `output` (`steps.<id>.output`, puis des clés ou des index de liste), donc `${steps.search}` et `${steps.search.count}` reçoivent aussi un 422. Le `then` et le `else` d'une branche doivent désigner des étapes placées après elle. Les branches ne sautent qu'en avant, donc chaque lancement se termine.
 - `provider` doit figurer dans les `allowed_providers` du tenant. Le fournisseur compatible OpenAI passe par l'entrée `openai`, quel que soit son nom système, comme dans `resolve`. La création ne vérifie pas que le serveur détient une clé pour ce fournisseur.
 - Les outils intégrés de la v1 sont `mock_search` (fixtures déterministes) et `template`. `calculator` et `json_extract` ont été retirés de la v1 sur décision de l'utilisateur le 2026-12-19. Aucun outil n'accède au réseau.
 - Aucun champ n'accepte d'URL ni d'identifiants, puisque les champs inconnus sont refusés. Une URL écrite dans un prompt est acceptée. Les secrets sont refusés : chaque chaîne et chaque clé de la définition, ainsi que les clés du JSON contenu dans une chaîne, passent par le moteur de masquage avec les paramètres du tenant, et toute détection renvoie un 422 `definition_secret`.
 - La définition brute fait au plus 65536 octets de JSON UTF-8, mesurés avec l'espacement jsonb avant l'analyse. La forme stockée est mesurée de nouveau dans Postgres en texte jsonb, parce que jsonb écrit certains nombres en entier et que les valeurs par défaut ajoutent des champs. Un CHECK sur la table impose la même limite.
 - La forme stockée est la définition normalisée : valeurs par défaut remplies, avec `if` et `else` sous leurs noms JSON.
 
-L'étape 5b ajoute les lancements par-dessus ces définitions :
-- Chaque étape a un timeout et une politique de nouvelles tentatives (backoff exponentiel avec jitter, sur les types d'erreur listés dans `on`). Chaque tentative est un span avec son numéro `attempt`, et un span `retry` s'intercale entre deux tentatives. `asyncio.timeout(deadline_s)` impose l'échéance globale ; le `time_limit` de Celery (`deadline_s + 30`) ne sert que de filet de sécurité.
-- Les quotas par tenant sont vérifiés avant la mise en file puis de nouveau dans la tâche : exécutions runtime simultanées, tokens LLM par jour et coût estimé par jour.
-- Une branche peut sauter des étapes, et une étape suivante peut quand même désigner la sortie d'une étape sautée, car la vérification à la création prouve seulement que l'étape vient plus tôt dans la liste. Le runner devra gérer ce cas.
+#### Lancements
+
+`POST /workflows/{id}/runs` ([api-contract.md](api-contract.md#moteur-dexécution-runtime)) démarre un lancement dans `service.start_run` :
+- Sans `AGENTOPS_CELERY_BROKER_URL`, il répond 503 `runtime_unavailable` avant de lire quoi que ce soit.
+- `check_input` vérifie l'entrée par rapport à `input_schema` : types stricts, tous les noms obligatoires présents, aucun nom inconnu, et des chaînes de 16384 caractères au plus (`MAX_INPUT_STRING`). Les messages nomment le chemin, jamais la valeur, et une propriété inconnue est signalée par `input: unknown property`, puisque son nom est un texte du client.
+- L'entrée est masquée avec les paramètres du tenant. Une entrée que le masquage tronquerait (plus de 256 KiB en JSON) reçoit un 422 au lieu d'être stockée coupée, car les étapes verraient alors une entrée modifiée. Le résultat est chiffré dans `executions.input_enc`.
+- Sous un verrou consultatif par tenant (`runs:{tenant_id}`, tenu jusqu'au commit), le service lit les quotas et la consommation du jour, puis insère l'exécution : `origin = runtime`, PENDING, le `name` du workflow, `metadata` `{"workflow_version": n}`, un `trace_id` aléatoire, et `last_event_at` fixé à l'heure de création, qui sert aussi d'heure de première mise en file.
+- Après le commit, il met en file `agentops.run_workflow` avec seulement l'id du tenant et l'id de l'exécution, et un `time_limit` de `deadline_s + 30`. Si l'envoi échoue, la route répond quand même 202 et journalise `runtime_enqueue_failed`. La ligne est committée, donc la tâche de nettoyage du runtime la renvoie au bout de 5 minutes.
+
+`run_execution`, dans `modules/runtime/runner.py`, exécute le lancement. Toutes ses dépendances lui sont passées (base de données, paramètres, registre de fournisseurs, sleep, horloge), donc les tests le pilotent sans Celery. Aucune transaction ne reste ouverte pendant un appel de fournisseur ou d'outil. Il renvoie le statut terminal qu'il a écrit, ou None s'il n'en a écrit aucun.
+- Il commence par réclamer la ligne, de PENDING à RUNNING, avec `started_at` et `last_event_at`, à condition que le tenant soit actif (`deleted_at IS NULL`). Si aucune ligne ne change, il rend la main tout de suite sans rien écrire : le message a été relivré, le lancement était déjà démarré, annulé ou nettoyé, ou le tenant a été supprimé.
+- Il charge ensuite la définition, déchiffre l'entrée et charge le chiffreur et les paramètres de masquage du tenant.
+- Les étapes s'exécutent dans l'ordre de la liste. Une branche saute en avant jusqu'à sa cible, et les étapes qu'elle saute ne s'exécutent jamais.
+- Avant chaque tentative d'étape et chaque branche, il relit le statut, avec la même condition de tenant actif. Tout autre statut que RUNNING (annulé, nettoyé, tenant supprimé) arrête le lancement, et plus rien n'est écrit. Avant une tentative llm, la même lecture charge les `allowed_providers` du tenant et vérifie les quotas journaliers.
+
+Chemins dans les templates et les branches :
+- `$query` et `${input.query}` lisent une entrée. `${steps.<id>.output}` lit la sortie d'une étape, puis des clés d'objets et des index de listes. Rien n'utilise `getattr`.
+- Une référence à une étape qui ne s'est pas exécutée (une branche l'a sautée), une clé ou un index absent, ou une entrée facultative absente dans un template font échouer le lancement avec `invalid_reference`. Le message d'erreur est `invalid reference: <path>`, avec le seul chemin tiré de la définition.
+- Dans le `if.path` d'une branche, une entrée ou une clé absente se lit comme null. Une étape qui ne s'est pas exécutée donne quand même `invalid_reference`.
+- Une valeur de type chaîne entre telle quelle dans un template. Toute autre valeur y entre en JSON compact.
+- Un template rendu fait au plus 65536 caractères (`MAX_RENDERED_CHARS`, soit quatre entrées à leur limite). La taille est calculée avant de construire le texte, et un résultat plus grand fait échouer le lancement avec `template_too_large`. La sortie d'une étape peut être reprise dans les templates suivants : sans ce plafond, la taille se multiplierait à chaque étape.
+
+Les branches comparent avec l'égalité JSON : `true` n'est pas `1`, `1` est égal à `1.0`, et les autres valeurs doivent avoir le même type et la même valeur. Chaque branche écrit un span `agent_decision` dont les attributs contiennent `agentops.branch_target` et `agentops.branch_matched`.
+
+Sorties : une étape `llm` renvoie le texte de la réponse. `mock_search` renvoie `{"count": n, "results": [...]}` : des résultats fixes pour quelques requêtes connues, aucun pour `""`, `nothing` et `no results` (pour pouvoir tester une branche sur un compte de 0), et sinon une liste dérivée d'un hash de la requête, qui ne la reprend jamais. `template` renvoie son `text` rendu. La sortie de l'exécution est celle de la dernière étape exécutée, masquée puis chiffrée dans `output_enc`.
+
+Spans :
+- Chaque tentative écrit un span, `llm_call` ou `tool_call`, avec son numéro `attempt` à partir de 1, le statut `ok` ou `error`, et le type d'erreur dans `error_type`. L'entrée rendue (`system` et `prompt`, ou les arguments de l'outil) et la sortie sont masquées avec les paramètres du tenant, puis chiffrées.
+- Un span `llm_call` porte `provider`, `model` et les nombres de tokens, et son coût vient de `model_prices` comme à l'ingestion. Une tentative en échec ne déclare aucune consommation, donc elle est facturée à zéro token.
+- Entre deux tentatives, un span `retry` porte le numéro de la tentative suivante et les attributs `agentops.error_type` et `agentops.delay_s`.
+- Chaque écriture de span recalcule les totaux de l'exécution à partir de ses spans, dans la même transaction, comme l'ingestion.
+- Quand une annulation arrive pendant un appel en cours, le span de cet appel est quand même écrit et les totaux recalculés, car le coût a été dépensé et les quotas doivent le compter. Le statut n'est jamais écrasé.
+
+Timeouts, nouvelles tentatives et échéance :
+- Une tentative `llm` tourne sous `asyncio.timeout(timeout_s)`, et `LLMRequest.timeout_s` donne la même limite au fournisseur. Une tentative `tool` tourne sous `asyncio.timeout(timeout_s)`. Quand l'un des deux expire, le type d'erreur est `timeout`.
+- Une tentative en échec est relancée si son type figure dans `retry.on` et qu'il reste des tentatives. `invalid_request` n'est jamais dans `on`, donc il termine toujours le lancement. Après la dernière tentative, le lancement échoue avec le dernier type : `rate_limited`, `timeout`, `provider_error` ou `invalid_request`.
+- Le délai vaut `backoff_s * 2**(attempt - 1) * uniform(0.5, 1)`, et au moins `retry_after_s` pour `rate_limited`. Un délai qui atteindrait l'échéance globale fait échouer le lancement tout de suite avec `deadline_exceeded`. Le statut est relu avant le span `retry` et l'attente, donc une annulation arrivée pendant la tentative n'a ni l'un ni l'autre.
+- `asyncio.timeout(deadline_s)` couvre tout le lancement après la réclamation, et le fait échouer avec `deadline_exceeded`. Une `TimeoutError` que cette échéance n'a pas levée se termine en `internal_error`. Le `time_limit` de Celery (`deadline_s + 30`) ne sert que de filet de sécurité, et la tâche de nettoyage du runtime fait échouer une ligne RUNNING `deadline_s + 60` s après son démarrage.
+
+Chaque écriture terminale est un `UPDATE ... WHERE status = 'RUNNING'` qui fixe `ended_at` et `duration_ms`, donc une annulation ou une tâche de nettoyage l'emporte toujours. COMPLETED stocke la sortie. FAILED stocke `error_type` et un message chiffré, qui est le texte fixe `Workflow run failed: <error_type>`, ou le chemin de la référence pour `invalid_reference`, jamais un texte du fournisseur. Toute autre exception fait échouer le lancement avec `internal_error`, et la ligne de log `runtime_run_failed` ne porte que l'id de l'exécution et la classe de l'erreur. Si même cette écriture échoue, `runtime_finish_failed` est journalisé et la tâche de nettoyage du runtime fait échouer la ligne après son échéance.
+
+#### Quotas
+
+Les quotas protègent les clés de fournisseurs du serveur lui-même, donc seules les exécutions runtime comptent. Ils sont stockés dans `tenants.quotas`, que seul un owner modifie (`PATCH /tenant`), et une clé absente ou null prend sa valeur par défaut :
+
+| Clé | Défaut | Refus avec (`detail`) |
+| - | - | - |
+| `max_concurrent_runs` | 5 | `concurrent_runs` |
+| `max_tokens_per_day` | 1000000 | `tokens_per_day` |
+| `max_cost_usd_per_day` | 10 | `cost_usd_per_day` |
+
+- La consommation (`quotas.usage`) tient en une requête : le nombre d'exécutions runtime ouvertes (PENDING ou RUNNING), et les tokens et le coût des exécutions runtime ouvertes ou terminées depuis 00:00 UTC aujourd'hui, chacune comptée en entier. Un lancement qui passe minuit compte en entier le jour où il se termine : aucune dépense n'échappe à la fenêtre, au prix d'un double comptage de ce qu'il a dépensé avant minuit.
+- `POST /workflows/{id}/runs` vérifie les trois sous le verrou par tenant, et un quota est épuisé dès que la consommation atteint la limite (`>=`). La réponse est un 429 `quota_exceeded` avec le nom du quota dans `detail`.
+- Le runner vérifie de nouveau les deux quotas journaliers au démarrage et avant chaque tentative llm, et fait échouer le lancement avec `quota_exceeded`. La concurrence n'est vérifiée que pour un nouveau lancement.
+- `DELETE /executions/{id}` répond 409 `counted_in_quota` pour une exécution runtime ouverte ou terminée depuis 00:00 UTC, la même fenêtre, pour qu'un admin ne puisse pas faire baisser la dépense qu'un owner a plafonnée.
+- La branche des exécutions terminées utilise l'index partiel `executions_runtime_ended` (migration 0008), et celle des exécutions ouvertes `executions_open_last_event`.
+
+#### Types d'erreur
+
+Une exécution runtime FAILED a l'une de ces valeurs d'`error_type` :
+
+| `error_type` | Écrit par | Quand |
+| - | - | - |
+| `quota_exceeded` | runner | Un quota journalier est épuisé au démarrage ou avant une tentative llm. |
+| `provider_not_allowed` | runner | Le fournisseur de l'étape ne figure plus dans `allowed_providers` au moment de la tentative. |
+| `provider_not_configured` | runner | Le fournisseur est autorisé, mais le serveur ne détient pas de clé pour lui. |
+| `invalid_reference` | runner | Un chemin désigne une étape qui ne s'est pas exécutée, une clé ou un index absent, ou une entrée facultative absente dans un template. |
+| `template_too_large` | runner | Un template rendu dépasserait 65536 caractères. |
+| `rate_limited`, `timeout`, `provider_error`, `invalid_request` | runner | Le type de la dernière tentative, quand il ne reste plus de nouvelle tentative. |
+| `deadline_exceeded` | runner, tâche de nettoyage du runtime | L'échéance globale a expiré, ou un délai avant nouvelle tentative la dépasserait ; ou la ligne est encore RUNNING `deadline_s + 60` s après son démarrage. |
+| `internal_error` | runner | Toute autre exception. |
+| `not_started` | tâche de nettoyage du runtime | La ligne est encore PENDING une heure après sa création. |
 
 ## 4. Suivi des LLM et des coûts
 
 ### Fournisseurs LLM
 
-`modules/llm` place chaque fournisseur derrière un même protocole (étape 3 de la Phase 3). Rien ne l'appelle encore : le moteur d'exécution et l'évaluateur `llm_judge` le feront dans des étapes suivantes.
+`modules/llm` place chaque fournisseur derrière un même protocole (étape 3 de la Phase 3). Le runner l'appelle depuis l'étape 5b, et l'évaluateur `llm_judge` le fera en Phase 5.
 
 - Le protocole `LLMProvider` a un `name` en lecture seule, la valeur canonique de `gen_ai.system`, et `async complete(request: LLMRequest) -> LLMResponse`.
 - `LLMRequest` : `model` (1 à 128 caractères imprimables), un prompt `system` facultatif, `messages` (1 à 100, de rôle `user` ou `assistant`), `max_tokens` (1 à 32768, 1024 par défaut), une `temperature` facultative (0 à 2) et `timeout_s` (1 à 300, 30 par défaut). Les prompts doivent pouvoir s'encoder en UTF-8 : un surrogate isolé est donc refusé avant qu'un fournisseur ne s'exécute.
@@ -306,7 +392,7 @@ Le `code` d'une erreur garde le `error.type` (ou le `error.code`) du fournisseur
 
 Implémentations :
 - `MockProvider(seed)` ne fait aucune I/O et ne dort jamais. Il connaît `mock-small` et `mock-large`, et tout autre modèle reçoit `InvalidRequest`. Le texte, les nombres de tokens et une latence entre 20 et 499 ms viennent d'un SHA-256 de la graine et de la requête : la même requête donne donc toujours la même réponse. Un marqueur dans un prompt lève l'erreur correspondante : `[mock:rate_limited]` (avec `retry_after_s` à null, pour que les tests n'attendent jamais), `[mock:timeout]`, `[mock:provider_error]` et `[mock:invalid_request]`. Le modèle est vérifié avant les marqueurs. La sortie s'arrête à `max_tokens`, avec `finish_reason` à `length` quand elle est coupée et à `stop` sinon.
-- `OpenAICompatibleProvider` envoie un POST à `{base_url}/chat/completions` avec `Authorization: Bearer`. Le prompt système passe en premier, sous forme de message `system`. Son `name` est `AGENTOPS_OPENAI_COMPAT_SYSTEM`. Le corps porte `max_tokens` ; les modèles OpenAI récents attendent `max_completion_tokens`, ce que l'étape du moteur d'exécution vérifiera.
+- `OpenAICompatibleProvider` envoie un POST à `{base_url}/chat/completions` avec `Authorization: Bearer`. Le prompt système passe en premier, sous forme de message `system`. Son `name` est `AGENTOPS_OPENAI_COMPAT_SYSTEM`. Le corps porte `max_tokens`, et la v1 le garde. Les modèles OpenAI récents attendent `max_completion_tokens` ; si l'un d'eux refuse la requête avec un 400, le lancement échoue avec `invalid_request`, qui n'est jamais relancé.
 - `AnthropicProvider` envoie un POST à `{base_url}/v1/messages` avec `x-api-key` et `anthropic-version: 2023-06-01`. Le prompt système est le champ `system` de premier niveau, le texte réunit les blocs `text`, et `finish_reason` reprend `stop_reason`.
 - Chacun des deux fournisseurs HTTP a son propre client httpx, sans redirections, sans proxy venu de l'environnement, avec vérification TLS et un plafond de 4 MiB sur le corps. [security-model.md](security-model.md#fournisseurs-llm) liste ces contrôles.
 
@@ -324,7 +410,7 @@ Configuration (côté serveur uniquement ; un fournisseur est configuré quand s
 Registre et résolution :
 - Au démarrage, le lifespan de l'application appelle `build_registry(settings)` et range le résultat dans `app.state.llm_providers`. Le registre contient toujours `mock`, contient le fournisseur compatible OpenAI sous son nom de système quand sa clé est définie, et contient `anthropic` quand cette clé-là est définie. À l'arrêt, `close_registry` ferme les clients HTTP avant Redis et la base. Chaque démarrage construit des clients neufs, car un client httpx fermé ne peut pas être rouvert.
 - `resolve(registry, tenant_allowed_providers, name)` vérifie d'abord la liste d'autorisation du tenant, pour qu'un tenant ne puisse pas sonder les clés que détient le serveur. Une étape peut désigner le fournisseur compatible OpenAI par son nom de système (par exemple `groq`) ou par `openai`, et les deux passent par l'entrée `openai` de la liste d'autorisation. Tout autre nom est vérifié tel quel. Un nom absent de la liste reçoit un 422 `provider_not_allowed`. Un nom personnalisé inconnu comme `azure` ne peut jamais être autorisé, et reçoit donc ce code lui aussi.
-- Un nom autorisé sans fournisseur configuré reçoit un 422 `provider_not_configured`. Ces deux erreurs sont des erreurs de validation et non des `LLMError`, donc la politique de relance ne les voit jamais.
+- Un nom autorisé sans fournisseur configuré reçoit un 422 `provider_not_configured`. Ces deux erreurs sont des erreurs de validation et non des `LLMError`, donc la politique de relance ne les voit jamais. Pendant un lancement, le runner résout le fournisseur avant chaque tentative llm avec une liste d'autorisation relue, et chacune de ces erreurs fait échouer le lancement avec le même nom comme `error_type`.
 
 Tenants et vocabulaire :
 - Les URL de base et les identifiants viennent uniquement de la configuration du serveur (environnement / coffre de secrets). Les tenants désignent les fournisseurs par leur nom. `tenants.allowed_providers` vaut `{mock}` par défaut, et l'activation d'un fournisseur externe est une action owner auditée. Son vocabulaire (`mock`, `openai`, `anthropic`) reste une constante du code.

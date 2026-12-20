@@ -106,3 +106,61 @@ Tests à la fin de l'étape : 1442 réussis, dont 171 dans `tests/runtime`, 95 %
 - Le module runtime importe `object_keys` depuis le module des exécutions. Le déplacer dans `security/redaction` supprimerait ce lien s'il devient gênant.
 
 La liste complète se trouve dans [security-model.md § Limites connues et risques résiduels](../security-model.md#limites-connues-et-risques-résiduels).
+
+## Jalon 5, partie 3 : lancements de workflows (étape 5b)
+
+Date : 2026-12-19
+
+### Périmètre
+
+Étape 5b de la Phase 3 : la route de lancement `POST /workflows/{workflow_id}/runs`, `start_run` et le verrou de lancement par tenant dans `modules/runtime/service.py`, `check_input` dans `definition.py`, et les nouveaux modules `queue.py` (le producteur de l'API), `quotas.py`, `runner.py`, `tools.py` et `reaper.py`. Côté worker, les tâches `agentops.run_workflow` et `agentops.reap_runtime` et la deuxième entrée beat. S'y ajoutent la migration 0008 (l'index `executions_runtime_ended`), la fermeture du producteur dans `main.py` et le refus 409 `counted_in_quota` dans `delete_execution`. Pas encore commité.
+
+L'étape a repris une exécution interrompue, dont le travail a été retrouvé sur le disque presque terminé. Il a été relu au regard des décisions du lead et n'a demandé qu'un correctif : `_resend_batch` renvoyait le nombre de lignes sélectionnées, et renvoie maintenant le nombre de lignes marquées puis envoyées.
+
+### Méthode
+
+Trois relecteurs ont travaillé chacun sous un seul angle : runner, sécurité et quotas. Ils ont signalé 8 constats, qui se ramènent à 7 problèmes distincts, puisque les angles runner et sécurité ont relevé le même. L'angle sécurité l'a classé critique, l'angle runner majeur. Le correcteur les a tous reproduits, et chaque test de non-régression échouait sur l'ancien code avant le correctif.
+
+Le contrôle final a lancé ruff, ruff format check, mypy strict (184 fichiers), la vérification du lockfile uv, le grep des tirets et toute la suite sous couverture : 1540 tests réussis, 95 % de couverture, 99 % sur `modules/runtime` (sa seule ligne manquée est l'`AssertionError` inatteignable après la boucle de nouvelles tentatives) et 100 % sur `worker/`. Il a ensuite lancé 57 mutants sur une copie de travail hors du dépôt. Chacun des 7 correctifs, une fois défait, a fait échouer un test. Les règles centrales aussi : seulement des ids dans le message, mise en file après le commit, annulation, vérifications des quotas au POST et dans la tâche avec leur borne `>=`, échéance, les deux timeouts d'étape, `retry.on`, formule du backoff et `retry_after_s`, aucune nouvelle tentative au delà de l'échéance, références sautées, sauts de branche, JSON dans les templates, égalité JSON, masquage et chiffrement des spans, de la sortie et de l'entrée, liste d'autorisation pendant le lancement, intervalle de renvoi des lancements en attente, délai de grâce de l'échéance, filtre d'origine de la tâche de nettoyage sdk, aucun import de Celery au démarrage de l'API, isolation par tenant des tâches de nettoyage, 202 après une mise en file ratée, 503 sans broker, vérifications de l'entrée et hygiène des logs. Quatre règles centrales ont survécu : la réclamation limitée à PENDING, la condition RUNNING des écritures terminales, le verrou consultatif et l'ordre des deux lots de la tâche de nettoyage. Quelques autres survivants étaient des filtres que les tests ne peuvent pas distinguer : des conditions sur l'origine et sur `created_at` déjà impliquées par la jointure sur le workflow et par `last_event_at`, les revérifications dans les `UPDATE`, qui ne comptent qu'en cas de course, et le résultat de la réclamation lors d'une relivraison, que la lecture de statut attrape de toute façon. Le contrôle a fait échouer l'étape sur deux trous majeurs dans les tests, et a trouvé deux problèmes mineurs.
+
+Les correctifs du contrôle final ont fermé les 4. Le contournement des quotas a reçu un test de non-régression qui échouait d'abord (le DELETE répondait 204). Les trois autres correctifs sont des tests, et chacun échoue sous le mutant qu'il vise : la réclamation qui accepte RUNNING, le `_finish` sans sa condition RUNNING, le verrou consultatif remplacé par une opération vide, et le lot de renvoi lancé avant le lot d'échec. Seuls ces 4 mutants ont été relancés, pas le script entier.
+
+### Constats
+
+| Gravité | Problème | Résultat |
+| - | - | - |
+| Critique | Les templates rendus n'avaient pas de plafond de taille. Un argument de template de 4096 caractères contient quelques centaines de copies de `${steps.a.output}`, donc une définition courte, acceptée à la création, faisait croître la sortie de façon exponentielle d'une étape à l'autre. Les angles runner et sécurité l'ont tous deux signalé. | Corrigé. `_render` calcule la taille finale avant de construire le texte et fait échouer le lancement avec `template_too_large` au delà de 65536 caractères (`MAX_RENDERED_CHARS`). Un template d'exactement 65536 caractères s'exécute toujours. |
+| Mineur | Une annulation arrivée pendant une tentative qui échouait ensuite avec un type relançable recevait quand même un span `retry`, dont le recalcul déplaçait `last_event_at` sur la ligne CANCELLED, et un backoff complet allant jusqu'à 240 s avant la lecture de statut suivante. | Corrigé. Le statut est relu avant le span `retry` et l'attente. |
+| Mineur | La vérification à la création acceptait n'importe quel chemin `steps.<earlier id>...`, alors que le runner a besoin de `steps.<id>.output`. `${steps.search}`, `${steps.search.count}` ou un chemin de branche `steps.search.count` passaient la création et faisaient échouer chaque lancement. | Corrigé. La création exige `output` comme deuxième segment. Une fixture de test qui utilisait `${steps.plan.text}` utilise maintenant `.output`, comme dans `architecture.md`. |
+| Mineur | Le runner ne vérifiait jamais `tenants.deleted_at`. Après `DELETE /tenant`, un message en file ou relivré réclamait quand même la ligne, appelait le fournisseur avec les clés du serveur et écrivait des spans. | Corrigé. La réclamation et chaque lecture de statut exigent un tenant actif. Un message en file ne change rien, et un lancement en cours s'arrête à sa lecture de statut suivante. |
+| Mineur | Les fenêtres journalières comptaient la dépense par `created_at`, donc un lancement créé avant minuit UTC et exécuté après n'était comparé à aucune fenêtre. | Corrigé. La consommation compte chaque lancement runtime ouvert et chaque lancement runtime terminé depuis 00:00 UTC, chacun en entier. |
+| Mineur | Avec le broker en marche et les workers arrêtés, la tâche de nettoyage des lancements en attente envoyait un nouveau message par ligne PENDING toutes les 5 minutes, sans fin, soit environ 288 par ligne et par jour. | Corrigé. Un lancement PENDING de plus d'une heure (`PENDING_MAX_AGE`) échoue en `not_started`, et le lot d'échec passe avant le lot de renvoi. Les messages n'ont toujours pas d'`expires`, car un arriéré plus long que l'expiration empêcherait tout lancement de démarrer. |
+| Mineur | Aucun index ne contenait `origin`, donc la requête des quotas, lancée sous le verrou par tenant et avant chaque tentative llm, lisait toutes les exécutions du jour du tenant, sdk comprises. | Corrigé. La migration 0008 ajoute l'index partiel `executions_runtime_ended` sur `(tenant_id, ended_at) WHERE origin = 'runtime'`, et un test vérifie avec EXPLAIN que la requête l'utilise. |
+| Majeur (contrôle final) | Aucun test ne protégeait deux règles centrales : la réclamation au démarrage est limitée à PENDING, et les écritures terminales exigent RUNNING. Une réclamation qui accepterait RUNNING relancerait un workflow relivré et dépenserait une seconde fois, et un `_finish` sans sa condition écraserait une annulation ou une tâche de nettoyage par COMPLETED. | Corrigé avec deux tests : une relivraison pendant un lancement renvoie None avec une seule requête au fournisseur et un seul span, et une annulation pendant la dernière tentative laisse la ligne CANCELLED sans sortie. |
+| Majeur (contrôle final) | Le test de lancements simultanés se rencontrait avant le verrou consultatif, donc les deux requêtes passaient encore chacune leur tour et le test réussissait sans le verrou. | Corrigé. Les deux requêtes se rencontrent maintenant après la lecture de la consommation, et le test échoue sans le verrou. |
+| Mineur (contrôle final) | La consommation est additionnée sur les lignes présentes, et les admins peuvent supprimer des exécutions : un admin pouvait donc supprimer les lancements du jour pour contourner un plafond journalier que seul un owner peut fixer. | Corrigé. `DELETE /executions/{id}` répond 409 `counted_in_quota` pour une exécution runtime ouverte ou terminée depuis 00:00 UTC, et un id inconnu reçoit toujours un 404. Les lancements terminés avant aujourd'hui et les exécutions sdk se suppriment comme avant. |
+| Mineur (contrôle final) | Aucun test ne couvrait l'ordre des deux lots de la tâche de nettoyage, donc une ligne au delà de `PENDING_MAX_AGE` pouvait recevoir un dernier message avant d'échouer. | Corrigé. Un test lance un passage juste après les deux limites et attend aucun message et une ligne FAILED `not_started`. |
+
+### Verdict
+
+Le jalon 5, partie 3 (lancements de workflows), est validé : le seul constat critique est corrigé, et aucun constat majeur n'est encore ouvert.
+
+Tests à la fin de l'étape : 1544 réussis, dont 271 dans `tests/runtime`, 95 % de couverture (4886 instructions, 239 manquées ; 99 % sur `modules/runtime` et 100 % sur `worker/` au contrôle final), ruff, ruff format check et mypy strict sans erreur.
+
+### Risques résiduels
+
+- Aucun vrai worker Celery ni aucun vrai broker n'a tourné pendant cette étape. Le producteur et les envois sont testés avec des faux et `apply()` en mode eager.
+- Les quotas journaliers sont vérifiés avant chaque appel llm, donc les appels en cours peuvent dépasser un plafond, d'un appel au plus par lancement en cours.
+- Un lancement qui passe minuit compte en entier le jour où il se termine, donc ce qu'il a dépensé avant minuit compte deux fois.
+- Le 429 `quota_exceeded` ne porte pas de `Retry-After`, contrairement à la convention des autres réponses 429.
+- Un worker qui meurt en plein lancement laisse la ligne en RUNNING jusqu'à ce que la tâche de nettoyage du runtime la fasse échouer, `deadline_s + 60` s après son démarrage.
+- Un lancement en cours au moment où son tenant est supprimé reste en RUNNING, parce que les deux tâches de nettoyage sautent les tenants supprimés.
+- La tâche de nettoyage du runtime écrit `error_type` sans message d'erreur.
+- Le test de l'index des quotas ne lit le plan que sur une table vide.
+- Le script de mutation complet n'a pas été relancé après les correctifs du contrôle final.
+
+La liste complète se trouve dans [security-model.md § Limites connues et risques résiduels](../security-model.md#limites-connues-et-risques-résiduels).
+
+## Jalon 5 : verdict
+
+Le jalon 5 (intégrations LLM externes) est validé et fermé. Ses trois parties sont validées : les intégrations des fournisseurs, les définitions de workflows et les lancements de workflows. Le seul constat critique du jalon, la taille des templates dans la partie 3, est corrigé et couvert par des tests, et aucun constat majeur n'est ouvert. L'évaluateur `llm_judge` arrive en Phase 5 et n'est pas couvert par ce jalon.

@@ -106,3 +106,61 @@ Tests at the end of the step: 1442 passing, 171 of them in `tests/runtime`, 95% 
 - The runtime module imports `object_keys` from the executions module. Moving it to `security/redaction` would remove that link if it gets in the way.
 
 The full list is in [security-model.md § Known limitations and residual risks](../security-model.md#known-limitations-and-residual-risks).
+
+## Gate 5, part 3: workflow runs (step 5b)
+
+Date: 2026-12-19
+
+### Scope
+
+Phase 3 step 5b: the run route `POST /workflows/{workflow_id}/runs`, `start_run` and the per tenant run lock in `modules/runtime/service.py`, `check_input` in `definition.py`, and the new modules `queue.py` (the API producer), `quotas.py`, `runner.py`, `tools.py` and `reaper.py`. In the worker, the tasks `agentops.run_workflow` and `agentops.reap_runtime` and the second beat entry. Also migration 0008 (the `executions_runtime_ended` index), the producer shutdown in `main.py`, and the 409 `counted_in_quota` refusal in `delete_execution`. Not committed yet.
+
+The step was resumed from an interrupted run whose work was found on disk almost complete. It was reviewed against the lead decisions and needed one fix: `_resend_batch` returned the number of rows it selected, and now returns the number it stamped and sent.
+
+### Method
+
+Three reviewers worked with one lens each: runner, security and quota. They reported 8 findings, which come down to 7 distinct problems, since the runner and security lenses raised the same one. The security lens rated it critical and the runner lens major. The fixer reproduced all of them, and each regression test failed on the old code before the fix.
+
+The final gate ran ruff, the ruff format check, strict mypy (184 files), the uv lockfile check, the dash grep and the full suite under coverage: 1540 passing, 95% coverage, 99% on `modules/runtime` (its one missed line is the unreachable `AssertionError` after the retry loop) and 100% on `worker/`. It then ran 57 mutants on a scratch copy outside the repo. Each of the 7 fixes, once undone, made a test fail. So did the core rules: only ids in the message, enqueue after commit, cancellation, the POST and in-task quota checks with their `>=` boundary, the deadline, both step timeouts, `retry.on`, the backoff formula and `retry_after_s`, no retry past the deadline, skipped references, branch jumps, JSON in templates, JSON equality, redaction and encryption of spans, output and input, the allowlist at run time, the pending resend interval, the deadline grace, the sdk reaper's origin filter, no Celery import at API startup, per tenant reaper isolation, a 202 after a failed enqueue, the 503 without broker, the input checks and log hygiene. Four core rules survived: the PENDING only claim, the RUNNING condition on terminal writes, the advisory lock and the order of the two reaper batches. A few other survivors were filters the tests cannot tell apart: origin and `created_at` conditions already implied by the workflow join and `last_event_at`, the re-checks inside the `UPDATE`s, which only matter in a race, and the result of the redelivery claim, which the status read catches anyway. The gate failed the step on two major test gaps and found two minor problems.
+
+The gate fixes closed all 4. The quota bypass got a regression test that failed first (the DELETE answered 204). The three other fixes are tests, and each one fails under the mutant it targets: the claim that accepts RUNNING, the `_finish` without its RUNNING condition, the advisory lock replaced by a no-op, and the resend batch run before the fail batch. Only those 4 mutants were rerun, not the whole script.
+
+### Findings
+
+| Severity | Problem | Outcome |
+| - | - | - |
+| Critical | Rendered templates had no size cap. A template arg of 4096 characters fits a couple of hundred copies of `${steps.a.output}`, so a short definition, accepted at creation, made the output grow exponentially from step to step. The runner and security lenses both reported it. | Fixed. `_render` computes the final size before building the text and fails the run with `template_too_large` past 65536 characters (`MAX_RENDERED_CHARS`). A template at exactly 65536 characters still runs. |
+| Minor | A cancel that landed during an attempt that then failed with a retryable kind still got a `retry` span, whose recompute moved `last_event_at` on the CANCELLED row, and a full backoff of up to 240 s before the next status read. | Fixed. The status is read again before the `retry` span and the sleep. |
+| Minor | The check at creation accepted any `steps.<earlier id>...` path, while the runner needs `steps.<id>.output`. `${steps.search}`, `${steps.search.count}` or a branch path `steps.search.count` passed creation and failed every run. | Fixed. Creation requires `output` as the second segment. A test fixture that used `${steps.plan.text}` now uses `.output`, as in `architecture.md`. |
+| Minor | The runner never checked `tenants.deleted_at`. After `DELETE /tenant`, a queued or redelivered message still claimed the row, called the provider on the server's keys and wrote spans. | Fixed. The claim and every status read require a live tenant. A queued message changes nothing, and a run in flight stops at its next status read. |
+| Minor | The daily windows counted spend by `created_at`, so a run created before UTC midnight that ran after it was checked against no window. | Fixed. Usage counts every open runtime run and every runtime run ended since 00:00 UTC, each in full. |
+| Minor | With the broker up and the workers down, the pending reaper sent a new message per PENDING row every 5 minutes, without end, about 288 per row and per day. | Fixed. A PENDING run older than 1 h (`PENDING_MAX_AGE`) fails as `not_started`, and the fail batch runs before the resend batch. Messages still carry no `expires`, since a backlog longer than the expiry would stop every run from starting. |
+| Minor | No index included `origin`, so the quota query, run under the per tenant lock and before every llm attempt, read all of the tenant's executions of the day, sdk ones included. | Fixed. Migration 0008 adds the partial index `executions_runtime_ended` on `(tenant_id, ended_at) WHERE origin = 'runtime'`, and a test checks with EXPLAIN that the query uses it. |
+| Major (final gate) | No test protected two core rules: the start claim is PENDING only, and terminal writes require RUNNING. A claim that accepted RUNNING would run a redelivered workflow a second time and spend again, and a `_finish` without its condition would overwrite a cancel or a reaper with COMPLETED. | Fixed with two tests: a redelivery during a run returns None with one provider request and one span, and a cancel during the last attempt leaves the row CANCELLED with no output. |
+| Major (final gate) | The concurrent run test met before the advisory lock, so the two requests still took turns and the test passed without the lock. | Fixed. The two requests now meet after reading usage, and the test fails without the lock. |
+| Minor (final gate) | Usage is summed from live rows, and admins may delete executions, so an admin could delete today's runs to get around a daily cap that only an owner may set. | Fixed. `DELETE /executions/{id}` answers 409 `counted_in_quota` for a runtime execution that is open or ended since 00:00 UTC, and an unknown id still gets 404. Runs ended before today and sdk executions are deleted as before. |
+| Minor (final gate) | No test covered the order of the two reaper batches, so a row past `PENDING_MAX_AGE` could be sent one last time before failing. | Fixed. A test runs a beat just past both limits and expects no message and the row FAILED `not_started`. |
+
+### Verdict
+
+Gate 5, part 3 (workflow runs) passes: the one critical finding is fixed, and no major finding is still open.
+
+Tests at the end of the step: 1544 passing, 271 of them in `tests/runtime`, 95% coverage (4886 statements, 239 missed; 99% on `modules/runtime` and 100% on `worker/` in the final gate), ruff, ruff format check and strict mypy clean.
+
+### Residual risks
+
+- No real Celery worker or broker ran in this step. The producer and the sends are tested with fakes and eager `apply()`.
+- The daily quotas are checked before each llm call, so calls in flight can pass a cap, by up to one call per running run.
+- A run that crosses midnight counts in full on the day it ends, so its spend from before midnight counts twice.
+- 429 `quota_exceeded` carries no `Retry-After`, unlike the convention for other 429 responses.
+- A worker that dies mid-run leaves the row RUNNING until the runtime reaper fails it, `deadline_s + 60` s after its start.
+- A run in flight when its tenant is deleted stays RUNNING, because both reapers skip deleted tenants.
+- The runtime reaper writes `error_type` without an error message.
+- The quota index test reads the plan on an empty table only.
+- The full mutation script was not rerun after the gate fixes.
+
+The full list is in [security-model.md § Known limitations and residual risks](../security-model.md#known-limitations-and-residual-risks).
+
+## Gate 5: verdict
+
+Gate 5 (external LLM integrations) passes and is closed. Its three parts pass: the provider integrations, the workflow definitions and the workflow runs. The one critical finding of the gate, the template size in part 3, is fixed and covered by tests, and no major finding is open. The `llm_judge` evaluator comes in Phase 5 and is not covered by this gate.

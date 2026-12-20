@@ -25,7 +25,7 @@ tenants                                          # RLS : SELECT/UPDATE USING (id
   retention_days integer NOT NULL DEFAULT 30  CHECK (retention_days BETWEEN 1 AND 3650)
   redaction_config jsonb NOT NULL DEFAULT '{}'   # listes d'autorisation / de blocage par nom de clé, options e-mail/téléphone
   allowed_providers text[] NOT NULL DEFAULT '{mock}'
-  quotas jsonb NOT NULL DEFAULT '{}'             # concurrence du moteur d'exécution, tokens/jour, coût/jour
+  quotas jsonb NOT NULL DEFAULT '{}'             # concurrence du moteur d'exécution, tokens/jour, coût/jour ; une clé absente prend sa valeur par défaut (5 lancements, 1000000 tokens, 10 USD)
   created_at timestamptz NOT NULL
   deleted_at timestamptz                         # renseigné au début de la suppression
   # agentops_app : SELECT, UPDATE (name, retention_days, redaction_config, allowed_providers, quotas, deleted_at)
@@ -145,7 +145,7 @@ executions                                       # appartient au tenant, RLS for
   input_enc bytea, output_enc bytea
   metadata jsonb NOT NULL DEFAULT '{}' CHECK (jsonb_typeof(metadata) = 'object')   # étiquettes masquées et interrogeables
   started_at, ended_at timestamptz
-  last_event_at timestamptz                      # mis à jour à la création, par les lots de spans et à la complétion (pas à l'annulation) ; pour la tâche de nettoyage (reaper) des exécutions abandonnées
+  last_event_at timestamptz                      # mis à jour à la création, par les lots de spans, à la complétion et au démarrage runtime (pas à l'annulation) ; sur une ligne runtime PENDING, heure de la dernière mise en file ; lu par les tâches de nettoyage (reapers)
   duration_ms integer
   input_tokens, output_tokens, total_tokens integer NOT NULL DEFAULT 0
   cost_usd numeric(14,6)                         # voir "Sémantique des coûts"
@@ -157,7 +157,8 @@ executions                                       # appartient au tenant, RLS for
   INDEX (tenant_id, created_at DESC, id DESC)              # ordre par défaut des listes, rétention
   INDEX (tenant_id, agent_id, created_at DESC)
   INDEX (tenant_id, status, created_at DESC)
-  INDEX (tenant_id, status, last_event_at) WHERE status IN ('PENDING','RUNNING')   # tâches de nettoyage
+  INDEX (tenant_id, status, last_event_at) WHERE status IN ('PENDING','RUNNING')   # tâches de nettoyage, lancements ouverts dans la requête des quotas
+  INDEX (tenant_id, ended_at) WHERE origin = 'runtime'    # consommation des quotas runtime (executions_runtime_ended, migration 0008)
   INDEX USING gin (metadata jsonb_path_ops)                # prévu pour le filtre sur metadata ; inutilisé sous RLS (voir plus bas)
   # agentops_app : SELECT, INSERT, DELETE, UPDATE (status, started_at, ended_at, last_event_at, duration_ms,
   #   output_enc, input_tokens, output_tokens, total_tokens, cost_usd, cost_complete, span_count,
@@ -209,7 +210,13 @@ model_prices                                     # données de référence globa
 
 La migration 0007 crée `workflows` et ajoute `executions_workflow_fkey` : une exécution runtime désigne donc toujours un workflow de son propre tenant. Le CHECK `executions_runtime_workflow` liait déjà `workflow_id` à `origin = 'runtime'`. L'API mesure la taille de la définition sous sa forme texte jsonb avant l'insertion, donc une définition que le CHECK refuserait reçoit un 422 au lieu d'un 500.
 
-Le downgrade de 0007 supprime toutes les exécutions qui ont un `workflow_id` (leurs spans partent avec elles par cascade), puis supprime la clé étrangère et la table. Une exécution runtime ne peut pas exister sans son workflow, et une ligne orpheline ferait échouer la clé étrangère lors d'un upgrade suivant. Aucune exécution runtime n'existe avant l'étape 5b, mais ensuite un retour en arrière au delà de 0007 fait perdre cet historique de lancements.
+Le downgrade de 0007 supprime toutes les exécutions qui ont un `workflow_id` (leurs spans partent avec elles par cascade), puis supprime la clé étrangère et la table. Une exécution runtime ne peut pas exister sans son workflow, et une ligne orpheline ferait échouer la clé étrangère lors d'un upgrade suivant. Les exécutions runtime existent depuis l'étape 5b, donc un retour en arrière au delà de 0007 fait perdre cet historique de lancements.
+
+### Index des quotas runtime
+
+La migration 0008 ajoute l'index partiel `executions_runtime_ended` sur `executions (tenant_id, ended_at) WHERE origin = 'runtime'`. La requête des quotas runtime compte les exécutions runtime ouvertes ou terminées depuis 00:00 UTC, et cet index sert la branche des exécutions terminées : la requête ne parcourt jamais les exécutions sdk du tenant, qui forment l'essentiel du volume. La branche des exécutions ouvertes utilise `executions_open_last_event`. La RLS et les droits ne changent pas, et le downgrade supprime l'index. Un test capture la vraie requête, lance EXPLAIN dessus avec les parcours séquentiels désactivés et vérifie que l'index est utilisé.
+
+`last_event_at` sert aussi au runtime : `POST /workflows/{id}/runs` le fixe à l'heure de création, et la tâche de nettoyage des lancements en attente le met à jour avant chaque renvoi, donc sur une ligne runtime PENDING il donne l'heure de la dernière mise en file. Aucune colonne n'a été ajoutée pour cela.
 
 ### Prix des modèles
 
@@ -372,6 +379,6 @@ Droits et politiques : `agentops_app` n'a que `INSERT, SELECT`, avec `FOR SELECT
 ## Rétention et suppression
 
 - Rétention : une tâche Celery nocturne liste les tenants via le rôle auth puis, pour chaque tenant et dans ses propres transactions limitées à ce tenant, supprime par lots les `executions` dont `created_at < now() - retention_days` (avec cascade vers les spans et les résultats d'évaluation) ainsi que les anciens `alert_events`. Elle écrit une entrée d'audit par passage.
-- Exécution isolée : un admin appelle `DELETE /executions/{id}`, qui supprime ses spans par cascade et écrit une ligne d'audit `execution.deleted` avec le `trace_id`.
+- Exécution isolée : un admin appelle `DELETE /executions/{id}`, qui supprime ses spans par cascade et écrit une ligne d'audit `execution.deleted` avec le `trace_id`. Une exécution runtime ouverte ou terminée depuis 00:00 UTC compte dans les quotas du jour : elle reçoit donc un 409 `counted_in_quota` tant qu'elle n'est pas terminée et qu'un nouveau jour UTC n'a pas commencé.
 - Tenant : `DELETE /tenant` (owner, confirmation par le slug) renseigne `deleted_at` et révoque tous les jetons de rafraîchissement du tenant, si bien que tous les identifiants du tenant reçoivent ensuite un 401. `tenant_data_keys` existe depuis la migration 0005, mais le rôle app ne peut pas y supprimer de ligne. Le worker supprimera toutes les lignes de `tenant_data_keys` (crypto-effacement des données vivantes, validé en premier), puis une tâche du worker supprimera la ligne du tenant ; `ON DELETE CASCADE` retirera toutes les lignes qui lui appartiennent.
 - Garanties : les lignes supprimées disparaissent immédiatement de l'application, mais leur texte chiffré peut subsister dans les tuples morts, le WAL et les sauvegardes jusqu'au passage du vacuum et à l'expiration des sauvegardes. Pour un tenant supprimé, ces copies ne deviennent illisibles qu'une fois qu'aucune sauvegarde ne contient plus ses clés enveloppées : la durée de rétention des sauvegardes borne donc l'effacement réel. Faire tourner la clé maîtresse après la suppression d'un tenant raccourcit cette fenêtre.

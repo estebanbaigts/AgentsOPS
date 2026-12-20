@@ -29,7 +29,7 @@ Errors use RFC 7807 `application/problem+json`:
 - Validation errors never echo the submitted value (pydantic's `input`, `ctx` and `url` are stripped). For an unknown field, the location stops at its parent object, so the key the client chose is not echoed either.
 - Text fields (names, emails, redaction keys, the audit log `action` filter) reject C0 and C1 control characters, line and paragraph separators and bidi overrides with 422.
 - A resource from another tenant and a missing resource both return 404, never 403, so IDs cannot be probed. 403 means the resource is yours but your role or scope does not allow the action.
-- 429 responses include `Retry-After`.
+- 429 responses include `Retry-After`, except 429 `quota_exceeded` from `POST /workflows/{workflow_id}/runs`.
 - The execution write routes (`POST /executions`, `POST /executions/{id}/events`, `POST /executions/{id}/complete` and `POST /ingest`) wait at most 5 s for a lock. Past that they answer 503 `service_unavailable` with `Retry-After: 1`, which the SDK retries.
 
 Time filters are `from` and `to`, in ISO-8601 with a timezone. The maximum range is 366 days for execution-level queries, and 90 days for span-level analytics and for sorting by duration or cost.
@@ -108,7 +108,7 @@ Every mutation above answers 403 to an API key, whatever its scopes. A key with 
 | POST | /executions/{id}/events | member / ingest | Body: `items`, at most 500 span events, with the per item results of `/ingest`. `type` and `trace_id` are optional here, and a `trace_id` that differs from the execution's gets `validation`. An unknown execution gets 404 for the whole request. |
 | POST | /executions/{id}/complete | member / ingest | Body: `status` (`COMPLETED` or `FAILED`), `output?`, `error?` (`type` of 1 to 128 printable characters, `message?`), `ended_at?` (server time by default). Returns 200 with the summary. The same terminal status again is a no-op (200), and any other status gets 409 `already_terminal`. An execution whose origin is not `sdk` gets 422, and so does a secret in `error.type`. |
 | POST | /executions/{id}/cancel | member | Users only. A PENDING or RUNNING execution of any origin becomes CANCELLED, with `ended_at` set to server time. An execution already CANCELLED is returned as is (200), and another terminal status gets 409 `already_terminal`. |
-| DELETE | /executions/{id} | admin | Deletes the execution and its spans, writes an `execution.deleted` audit row with the `trace_id`, and returns 204. |
+| DELETE | /executions/{id} | admin | Deletes the execution and its spans, writes an `execution.deleted` audit row with the `trace_id`, and returns 204. A runtime execution that is PENDING or RUNNING, or that ended since 00:00 UTC today, gets 409 `counted_in_quota`, because it counts toward today's runtime quotas. An unknown execution gets 404. |
 | POST | /ingest | member / ingest | SDK batch endpoint. See below. |
 
 The summary of an execution has `id`, `agent_id`, `workflow_id`, `trace_id`, `origin`, `name`, `status`, `metadata`, `started_at`, `ended_at`, `last_event_at`, `duration_ms`, `input_tokens`, `output_tokens`, `total_tokens`, `cost_usd`, `cost_complete`, `span_count`, `error_type` and `created_at`.
@@ -123,9 +123,9 @@ A deadlock between two writers reruns the whole transaction, up to 3 attempts.
 | POST | /agents/{agent_id}/workflows | member. Body: `name` (1 to 100 printable characters, stripped) and `definition` (the v1 schema, see [architecture.md](architecture.md#execution-runtime-server-side)). Unknown fields get 422. Creates the next version of that name for the agent, starting at 1. Returns 201 with `id`, `agent_id`, `name`, `version`, `definition` (the stored form, defaults included), `created_by` and `created_at`. An unknown agent or another tenant's agent gets 404. A tenant holds at most 10000 workflow versions, so a create past that gets 409 `workflow_limit`. |
 | GET | /agents/{agent_id}/workflows | viewer / read. Keyset pagination ordered by `created_at` then `id`, descending, so the newest version comes first. Optional `name` filter (exact match). Each item has `id`, `agent_id`, `name`, `version`, `created_by` and `created_at`, without the definition. An unknown agent or another tenant's agent gets 404. |
 | GET | /workflows/{workflow_id} | viewer / read. Returns the item with its `definition`. An unknown workflow or another tenant's workflow gets 404. |
-| POST | /workflows/{workflow_id}/runs | member. Comes in step 5b: quota check, then 202 with the execution id (PENDING, enqueued after commit). |
+| POST | /workflows/{workflow_id}/runs | member. Body: `input`, a JSON object checked against the workflow's `input_schema` (`{}` by default, and the body may be left out). Unknown fields get 422. Checks the quotas, creates a runtime execution in PENDING, commits it, then enqueues it. Returns 202 with the execution summary (`id`, `status` `PENDING`, `workflow_id`, `created_at` and the other summary fields). An unknown workflow or another tenant's workflow gets 404. The other errors are listed below. |
 
-The create route answers 403 to an API key, whatever its scopes. No route changes or deletes a version, so a change is a new version. A create writes a `workflow.created` audit row with the agent id and the name in the details, never the definition.
+The create and run routes answer 403 to an API key, whatever its scopes. No route changes or deletes a version, so a change is a new version. A create writes a `workflow.created` audit row with the agent id and the name in the details, never the definition.
 
 Versions of one name are numbered under a per tenant lock, so two concurrent creates get 1 and 2 instead of a 500. In an agent's list, newest first matches version order: a new version's `created_at` is at least 1 µs after the agent's newest one, so it can carry microseconds (for example `...39.000001Z`).
 
@@ -133,6 +133,13 @@ A rejected definition gets one of these errors, and none echoes the submitted va
 - `validation` (422): schema errors, a definition over 65536 bytes (measured on the raw JSON and again on the stored jsonb text), and reference or branch errors, whose message gives the path, for example `steps[1].then: must name a step after the branch`. A bad step `type` gets the fixed message `type must be llm, tool or branch`. A bad `input_schema.properties` map or tool `args` map gets one fixed error that names no key, so thousands of bad entries still give one error.
 - `provider_not_allowed` (422): an `llm` step names a provider outside the tenant's `allowed_providers`. `detail` names the step id.
 - `definition_secret` (422): the redaction engine, run with the tenant's `redaction_config`, found something in a string, in a key or in the keys of JSON held in a string. `detail` gives the field path, for example `steps[0].prompt_template contains a secret`, and a key is reported under the path of its parent.
+
+A run request gets one of these errors, and none echoes the input:
+- `validation` (422): `input.<name>: required`, `input.<name>: must be ...` (for example `must be a string of at most 16384 characters` or `must be an integer`), `input: unknown property`, which does not quote the name, and `input must be at most 262144 bytes as JSON` when redaction would have to truncate the input.
+- `quota_exceeded` (429): `detail` is `concurrent_runs`, `tokens_per_day` or `cost_usd_per_day`, the first quota used up (see [architecture.md](architecture.md#quotas)). This 429 carries no `Retry-After`.
+- `runtime_unavailable` (503): the server has no `AGENTOPS_CELERY_BROKER_URL`, so it cannot enqueue runs.
+
+A 202 means the row is committed. If the enqueue itself fails, the route still answers 202, and the runtime reaper sends the run again after 5 minutes. The run then goes on in the worker: `GET /executions/{id}` gives its status, output and error, `/events` and `/trace` its spans, and `POST /executions/{id}/cancel` stops it. A failed run has an `error_type` from the list in [architecture.md](architecture.md#error-types).
 
 ### LLM monitoring and analytics
 | Method | Path | Access | Notes |

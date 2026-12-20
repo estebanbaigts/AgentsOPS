@@ -25,7 +25,7 @@ tenants                                          # RLS: SELECT/UPDATE USING (id 
   retention_days integer NOT NULL DEFAULT 30  CHECK (retention_days BETWEEN 1 AND 3650)
   redaction_config jsonb NOT NULL DEFAULT '{}'   # key-name allow/deny lists, email/phone toggles
   allowed_providers text[] NOT NULL DEFAULT '{mock}'
-  quotas jsonb NOT NULL DEFAULT '{}'             # runtime concurrency, tokens/day, cost/day
+  quotas jsonb NOT NULL DEFAULT '{}'             # runtime concurrency, tokens/day, cost/day; a missing key takes its default (5 runs, 1000000 tokens, 10 USD)
   created_at timestamptz NOT NULL
   deleted_at timestamptz                         # set when deletion starts
   # agentops_app: SELECT, UPDATE (name, retention_days, redaction_config, allowed_providers, quotas, deleted_at)
@@ -145,7 +145,7 @@ executions                                       # tenant-owned, forced RLS (mig
   input_enc bytea, output_enc bytea
   metadata jsonb NOT NULL DEFAULT '{}' CHECK (jsonb_typeof(metadata) = 'object')   # redacted, queryable tags
   started_at, ended_at timestamptz
-  last_event_at timestamptz                      # set on creation, span batches and completion (not cancel); for the abandoned-execution reaper
+  last_event_at timestamptz                      # set on creation, span batches, completion and a runtime start (not cancel); on a PENDING runtime row, the last enqueue time; read by the reapers
   duration_ms integer
   input_tokens, output_tokens, total_tokens integer NOT NULL DEFAULT 0
   cost_usd numeric(14,6)                         # see "Cost semantics"
@@ -157,7 +157,8 @@ executions                                       # tenant-owned, forced RLS (mig
   INDEX (tenant_id, created_at DESC, id DESC)              # default list order, retention
   INDEX (tenant_id, agent_id, created_at DESC)
   INDEX (tenant_id, status, created_at DESC)
-  INDEX (tenant_id, status, last_event_at) WHERE status IN ('PENDING','RUNNING')   # reapers
+  INDEX (tenant_id, status, last_event_at) WHERE status IN ('PENDING','RUNNING')   # reapers, open runs in the quota query
+  INDEX (tenant_id, ended_at) WHERE origin = 'runtime'    # runtime quota usage (executions_runtime_ended, migration 0008)
   INDEX USING gin (metadata jsonb_path_ops)                # meant for the metadata filter; unused under RLS (see below)
   # agentops_app: SELECT, INSERT, DELETE, UPDATE (status, started_at, ended_at, last_event_at, duration_ms,
   #   output_enc, input_tokens, output_tokens, total_tokens, cost_usd, cost_complete, span_count,
@@ -209,7 +210,13 @@ model_prices                                     # global reference data, no ten
 
 Migration 0007 creates `workflows` and adds `executions_workflow_fkey`, so a runtime execution always points at a workflow of its own tenant. The `executions_runtime_workflow` CHECK already tied `workflow_id` to `origin = 'runtime'`. The API measures the definition size in the jsonb text form before the insert, so a definition that the CHECK would refuse gets 422 instead of a 500.
 
-The downgrade of 0007 deletes every execution that has a `workflow_id` (their spans go with them by cascade), then drops the foreign key and the table. A runtime execution cannot exist without its workflow, and an orphan row would make a later upgrade fail on the foreign key. No runtime execution exists before step 5b, but after it a rollback through 0007 loses that run history.
+The downgrade of 0007 deletes every execution that has a `workflow_id` (their spans go with them by cascade), then drops the foreign key and the table. A runtime execution cannot exist without its workflow, and an orphan row would make a later upgrade fail on the foreign key. Runtime executions exist since step 5b, so a rollback through 0007 loses that run history.
+
+### Runtime quota index
+
+Migration 0008 adds the partial index `executions_runtime_ended` on `executions (tenant_id, ended_at) WHERE origin = 'runtime'`. The runtime quota query counts runtime executions that are open or ended since 00:00 UTC, and this index serves the ended branch, so the query never scans the tenant's sdk executions, which carry most of the volume. The open branch uses `executions_open_last_event`. RLS and grants are unchanged, and the downgrade drops the index. A test captures the real query, runs EXPLAIN on it with sequential scans disabled and checks that the index is used.
+
+`last_event_at` also serves the runtime: `POST /workflows/{id}/runs` sets it to the creation time, and the pending reaper stamps it before each resend, so on a PENDING runtime row it is the last enqueue time. No column was added for it.
 
 ### Model prices
 
@@ -372,6 +379,6 @@ Grants and policies: `agentops_app` has `INSERT, SELECT` only, with `FOR SELECT 
 ## Retention and deletion
 
 - Retention: a nightly Celery job lists tenants through the auth role, then, per tenant in its own scoped transactions, deletes in batches `executions` with `created_at < now() - retention_days` (cascading to spans and evaluation results) and old `alert_events`, and writes one audit entry per run.
-- Single execution: an admin calls `DELETE /executions/{id}`, which deletes its spans by cascade and writes an `execution.deleted` audit row with the `trace_id`.
+- Single execution: an admin calls `DELETE /executions/{id}`, which deletes its spans by cascade and writes an `execution.deleted` audit row with the `trace_id`. A runtime execution that is open or ended since 00:00 UTC counts toward today's quotas, so it gets 409 `counted_in_quota` until it has ended and a new UTC day has begun.
 - Tenant: `DELETE /tenant` (owner, confirmed by slug) sets `deleted_at` and revokes every refresh token of the tenant, so every credential of the tenant gets 401 from then on. `tenant_data_keys` exists since migration 0005, but the app role cannot delete from it. The worker will delete all `tenant_data_keys` rows (crypto-shredding of live data, committed first), then a worker job will delete the tenant row; `ON DELETE CASCADE` removes all tenant-owned rows.
 - Guarantees: deleted rows disappear from the application immediately, but their ciphertext can survive in dead tuples, WAL and backups until vacuum and backup expiry. For a deleted tenant, those copies are unreadable only once no backup still holds its wrapped keys, so the backup retention period bounds true erasure. Rotating the master key after a tenant deletion shortens that window.

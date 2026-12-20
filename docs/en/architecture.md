@@ -111,7 +111,8 @@ backend/src/agentops_server/
     agents/
     executions/  executions + spans (traces), ingestion
     llm/         provider abstraction + pricing
-    runtime/     workflow definitions, runner (timeouts, retries, cancellation)
+    runtime/     workflow definitions, runs, runner (timeouts, retries, cancellation),
+                 quotas, run queue, runtime reapers
     analytics/
     evaluations/
     alerts/
@@ -138,7 +139,7 @@ Rules:
 
 ### Worker
 
-The worker exists since Phase 3 step 4 (`backend/src/agentops_server/worker/`, Celery 5.7 with the Redis transport). It runs one scheduled job so far, the abandoned execution reaper.
+The worker exists since Phase 3 step 4 (`backend/src/agentops_server/worker/`, Celery 5.7 with the Redis transport). It executes the workflow runs that the API enqueues, and two scheduled jobs: the abandoned execution reaper and, since step 5b, the runtime reaper.
 
 `create_celery(settings)` in `worker/app.py` builds the app. The module attribute `app` is built on first access, so `-A agentops_server.worker.app` works and importing the module needs no settings. Without `AGENTOPS_CELERY_BROKER_URL`, the worker and beat stop at startup with `RuntimeError: AGENTOPS_CELERY_BROKER_URL is not set: the worker needs a broker`. The Celery settings:
 
@@ -157,13 +158,22 @@ A receiver on `signals.setup_logging` calls `configure_worker_logging`, which ru
 
 The bridge, `run(coro_factory, *, llm=False)` in `worker/bridge.py`, gives each task a fresh event loop through `asyncio.run`. Inside it, the coroutine reads `get_settings()`, opens a `Database` with `NullPool`, builds the LLM registry only when `llm=True`, and passes them to the task as a frozen `Resources(settings, db, llm)`. In `finally` it closes the registry, then disposes the engines. Engines and HTTP clients bind to the loop that opened them, so nothing outlives a run. `Database` takes an optional `poolclass`, and the API keeps its pooled engines. A test runs two eager tasks back to back in one process and fails on any "different loop", unclosed, never awaited or destroyed warning. Another checks that both engines use `NullPool`, that both runs dispose their `Database`, and that the registry is built only on request and closed afterwards.
 
-Tasks live in `worker/tasks.py`. Celery ships no types, so mypy treats it as `Any` (one override in `pyproject.toml`), and tasks are registered with the call form `shared_task(name=...)(fn)`, because strict mypy rejects an untyped decorator. The only task is `agentops.reap_abandoned_executions`. It takes no arguments and returns the number of executions it failed.
+Tasks live in `worker/tasks.py`. Celery ships no types, so mypy treats it as `Any` (one override in `pyproject.toml`), and tasks are registered with the call form `shared_task(name=...)(fn)`, because strict mypy rejects an untyped decorator. There are three tasks:
+
+| Task | Arguments | What it does |
+| - | - | - |
+| `agentops.reap_abandoned_executions` | none | Runs the abandoned execution reaper and returns the number of executions it failed. |
+| `agentops.run_workflow` | `tenant_id`, `execution_id` (strings) | Calls `run_execution` through the bridge with `llm=True`, so the run gets its own provider registry (see [Runs](#runs)). |
+| `agentops.reap_runtime` | none | A bound task that runs the runtime reaper and returns `[resent, failed]`. It sends messages through its own `task.app`, so the worker builds no second producer. |
 
 The beat schedule is in `worker/schedule.py`:
 
 | Entry | Task | Every | Options |
 | - | - | - | - |
 | `reap-abandoned-executions` | `agentops.reap_abandoned_executions` | 60 s | `expires` 50 s, so a worker that was stopped never comes back to a backlog |
+| `reap-runtime-executions` | `agentops.reap_runtime` | 60 s | `expires` 50 s, as above |
+
+The API sends run messages with its own producer, in `modules/runtime/queue.py`. `build_producer` makes a minimal Celery app with the broker URL, the JSON serializer, `accept_content` `["json"]`, no result backend and `task_ignore_result`. `get_producer` builds it on the first run and keeps it on `app.state.run_producer`, and the lifespan closes it at shutdown with `close_producer`. Celery is imported only at that first run, and the API never imports `worker/`, so `create_celery`, the logging receiver and the `hide_task_data` filter stay in the worker. `enqueue` sends `agentops.run_workflow` by name with `send_task` in a thread (`asyncio.to_thread`), so the publish does not block the event loop.
 
 The abandoned execution reaper (`modules/executions/reaper.py`):
 - It lists live tenants (`deleted_at IS NULL`) through the auth role, then works on each tenant in one `agentops_app` tenant session per batch, with the 5 s `lock_timeout` and the deadlock retry that ingestion uses.
@@ -173,11 +183,17 @@ The abandoned execution reaper (`modules/executions/reaper.py`):
 - A failing tenant logs `reaper_tenant_failed` with its id and the error class only, and the run goes on with the next tenant. Rounds that already committed still count. `executions_abandoned` (tenant id and count) is logged only when the count is above 0. The reaper writes no audit row, since it is a system action over possibly many rows.
 - A late completion of a reaped execution follows the terminal rules below: FAILED again is a no-op, and COMPLETED gets 409 `already_terminal`.
 
-Configuration (both settings are server side; the API does not need the broker):
+The runtime reaper (`modules/runtime/reaper.py`) has the same shape: live tenants through the auth role, batches of up to 500 ids per tenant session with the 5 s `lock_timeout`, the deadlock retry and `FOR UPDATE SKIP LOCKED`, at most 20 rounds per tenant and run, and `reaper_tenant_failed` (tenant id and error class) when one tenant fails. For each tenant it runs two batches, in this order:
+- The fail batch takes runtime executions that are RUNNING past `started_at + deadline_s + 60 s` (`DEADLINE_GRACE_S`), and runtime executions still PENDING more than 1 h after `created_at` (`PENDING_MAX_AGE`). A conditional `UPDATE` repeats those conditions and sets `status = 'FAILED'`, `ended_at` to now, `duration_ms` and `error_type`: `deadline_exceeded` for a RUNNING row, `not_started` for a PENDING one, whose `started_at` stays null. The reaper has no tenant cipher, so it writes no `error_message_enc`. It logs `runtime_deadlines_exceeded` with the count.
+- The resend batch takes runtime executions still PENDING, created more than 5 min ago (`PENDING_AFTER`) and whose `last_event_at` is also more than 5 min old. On a PENDING row, `last_event_at` holds the last enqueue time. The batch stamps it to now with a conditional `UPDATE`, commits, then sends `agentops.run_workflow` again for each stamped row. Stamping before the send means a broker outage cannot turn into a flood of messages: a row gets at most one message every 5 minutes. It logs `runtime_executions_resent` with the count.
+- The fail batch runs first, so a row past `PENDING_MAX_AGE` is failed without being sent one last time. A PENDING row therefore gets about 12 messages at most before it fails as `not_started`, and its concurrency slot frees up.
+- The run messages (`agentops.run_workflow`) carry no `expires`, unlike the beat entries. With a queue backlog longer than the expiry, every message would expire before a worker reached it, and runs would never start.
+
+Configuration (both settings are server side):
 
 | Variable | Default | Meaning |
 | - | - | - |
-| `AGENTOPS_CELERY_BROKER_URL` | unset | Redis broker URL, `redis://` or `rediss://` only. Required by the worker and beat. A refused value is never echoed in the error. |
+| `AGENTOPS_CELERY_BROKER_URL` | unset | Redis broker URL, `redis://` or `rediss://` only. Required by the worker and beat. The API needs it only for `POST /workflows/{id}/runs`, which answers 503 `runtime_unavailable` without it. A refused value is never echoed in the error. |
 | `AGENTOPS_SDK_STALE_TIMEOUT_MIN` | `30` | Minutes after the last event before the reaper fails a RUNNING sdk execution, from 1 to 1440. |
 
 To start them, from `backend/` with the same environment as the API plus the broker URL:
@@ -203,6 +219,7 @@ The worker uses Celery's default prefork pool, and its banner shows the broker w
 PENDING ──▶ RUNNING ──▶ COMPLETED
    │           ├──────▶ FAILED      (error, timeout, retries exhausted, abandoned)
    │           └──────▶ CANCELLED
+   ├────────────────────▶ FAILED      (not_started)
    └────────────────────▶ CANCELLED
 ```
 
@@ -212,15 +229,16 @@ PENDING ──▶ RUNNING ──▶ COMPLETED
 | sdk | RUNNING → COMPLETED / FAILED | completion (`/complete` or an `/ingest` completion item) |
 | sdk | RUNNING → CANCELLED | `POST /executions/{id}/cancel`, by a member (API keys are refused) |
 | sdk | RUNNING → FAILED (`error_type = abandoned`) | reaper, every 60 s: `last_event_at` older than `AGENTOPS_SDK_STALE_TIMEOUT_MIN` (default 30) |
-| runtime | (create) → PENDING | `POST /workflows/{id}/runs` |
-| runtime | PENDING → RUNNING | worker, `UPDATE ... WHERE status = 'PENDING' RETURNING id` (exits if 0 rows, so redelivered tasks never run twice) |
-| runtime | RUNNING → COMPLETED / FAILED | worker; FAILED with `error_type = deadline_exceeded` from `asyncio.timeout` or from the reaper |
-| runtime | PENDING / RUNNING → CANCELLED | `POST /executions/{id}/cancel`; the runner re-reads status before each step and stops |
-| any | PENDING → re-enqueued | reaper, for runtime executions still PENDING after 5 min (lost enqueue) |
+| runtime | (create) → PENDING | `POST /workflows/{id}/runs`, after the quota check |
+| runtime | PENDING → RUNNING | worker, `UPDATE ... WHERE status = 'PENDING' RETURNING id`, which also requires a live tenant (exits if 0 rows, so redelivered tasks never run twice) |
+| runtime | RUNNING → COMPLETED / FAILED | worker, with `UPDATE ... WHERE status = 'RUNNING'`; FAILED with `error_type = deadline_exceeded` from `asyncio.timeout`, or from the runtime reaper once `started_at + deadline_s + 60 s` has passed |
+| runtime | PENDING / RUNNING → CANCELLED | `POST /executions/{id}/cancel`; the runner re-reads the status before every step, branch and retry and stops |
+| runtime | PENDING → re-enqueued | runtime reaper, for executions still PENDING whose last enqueue is more than 5 min old (lost enqueue) |
+| runtime | PENDING → FAILED (`error_type = not_started`) | runtime reaper, for executions still PENDING 1 h after creation |
 
-The sdk rows are implemented: the API rows in Phase 2 step 9, and the reaper in Phase 3 step 4 (see [Worker](#worker)). The runtime rows and their reapers come with the runner, in Phase 3 step 5b.
+The sdk rows are implemented: the API rows in Phase 2 step 9, and the reaper in Phase 3 step 4 (see [Worker](#worker)). The runtime rows and the runtime reaper came with the runner in Phase 3 step 5b.
 
-Terminal states are final. Every transition to a terminal state is a conditional `UPDATE ... WHERE status IN ('PENDING', 'RUNNING')`, and the runtime start uses `WHERE status = 'PENDING'`. Repeating the same terminal transition is an idempotent no-op: a completion with the same status, or a cancel of a CANCELLED execution. A different terminal status returns 409 `already_terminal`. Late spans for a terminal execution are stored, since they happened, and they update its totals, but they never change its status.
+Terminal states are final. Every transition to a terminal state is a conditional `UPDATE ... WHERE status IN ('PENDING', 'RUNNING')` or narrower: the runtime start uses `WHERE status = 'PENDING'`, and every terminal write of the runner uses `WHERE status = 'RUNNING'`, so a cancel or a reaper that lands first always wins. Repeating the same terminal transition is an idempotent no-op: a completion with the same status, or a cancel of a CANCELLED execution. A different terminal status returns 409 `already_terminal`. Late spans for a terminal execution are stored, since they happened, and they update its totals, but they never change its status.
 
 ### Ingestion semantics
 
@@ -236,7 +254,7 @@ The full contract is in [api-contract.md](api-contract.md#ingestion). In short:
 
 ### Execution runtime (server-side)
 
-The runtime runs declarative workflows only. Phase 3 step 5a delivers the definitions: the `workflows` table, the v1 schema in `modules/runtime/definition.py` and the routes that create and read versions (see [api-contract.md](api-contract.md#runtime)). Runs, the runner, quotas and the runtime reapers arrive in step 5b.
+The runtime runs declarative workflows only. Phase 3 step 5a delivered the definitions: the `workflows` table, the v1 schema in `modules/runtime/definition.py` and the routes that create and read versions (see [api-contract.md](api-contract.md#runtime)). Step 5b added runs: the run route, the runner in `modules/runtime/runner.py`, the quotas and the runtime reaper ([Worker](#worker)).
 
 Pydantic validates a definition once, when its version is created, and the version is then immutable:
 
@@ -270,23 +288,91 @@ Pydantic validates a definition once, when its version is created, and the versi
   - `branch`: `if` (a `path`, and an `equals` that is a string of at most 4096 characters, an integer, a boolean or null), `then` and `else`.
 - `retry` has `max_attempts` (1 to 5, default 1), `backoff_s` (0 to 30, default 1.0) and `on`, a subset of `rate_limited`, `timeout` and `provider_error` without repeats (all three by default).
 - `prompt_template`, `system_template` and tool args use `string.Template` with dotted names. There is no expression language and no `eval`. `$query` or `${input.query}` reads an input property, `${steps.plan.output}` reads what an earlier step returned, and `$$` writes a literal `$`. Every path segment after the first starts with a letter or a digit, so a path cannot name a dunder attribute. Inputs are scalars, so a path under one, such as `$query.first`, is refused.
-- References are resolved at creation. A template or a branch path that names an unknown input, or a step that does not come earlier in the list, gets 422. The `then` and `else` of a branch must name steps after it. Branches only jump forward, so every run terminates.
+- References are resolved at creation. A template or a branch path that names an unknown input, or a step that does not come earlier in the list, gets 422. A step path must go on with `output` (`steps.<id>.output`, then keys or list indexes), so `${steps.search}` and `${steps.search.count}` get 422 too. The `then` and `else` of a branch must name steps after it. Branches only jump forward, so every run terminates.
 - `provider` must be in the tenant's `allowed_providers`. The OpenAI compatible provider goes through the entry `openai` whatever its system name, as in `resolve`. Whether the server holds a key for that provider is not checked at creation.
 - The v1 built-in tools are `mock_search` (deterministic fixtures) and `template`. `calculator` and `json_extract` were dropped from v1 by user decision on 2026-12-19. There are no network tools.
 - No field takes a URL or a credential, since unknown fields are refused. A URL written inside a prompt is accepted. Secrets are refused: every string and every key of the definition, and the keys of JSON held in a string, go through the redaction engine with the tenant's settings, and any finding gets 422 `definition_secret`.
 - The raw definition is at most 65536 bytes of UTF-8 JSON, measured with jsonb spacing before parsing. The stored form is measured again in Postgres as jsonb text, because jsonb writes some numbers out at length and defaults add fields, and a CHECK on the table holds the same cap.
 - The stored form is the normalised definition: defaults filled in, with `if` and `else` under their JSON names.
 
-Step 5b adds runs on top of these definitions:
-- Each step has a timeout and a retry policy (exponential backoff with jitter, on the error kinds in `on`). Each attempt is a span with its `attempt` number, with a `retry` span between attempts. `asyncio.timeout(deadline_s)` enforces the global deadline; the Celery `time_limit` (`deadline_s + 30`) is only a backstop.
-- Per-tenant quotas are checked before enqueue and again inside the task: concurrent runtime executions, LLM tokens per day and estimated cost per day.
-- A branch can skip steps, and a later step can still name a skipped step's output, because the check at creation only proves the step comes earlier in the list. The runner has to handle that case.
+#### Runs
+
+`POST /workflows/{id}/runs` ([api-contract.md](api-contract.md#runtime)) starts a run in `service.start_run`:
+- Without `AGENTOPS_CELERY_BROKER_URL`, it answers 503 `runtime_unavailable` before reading anything.
+- `check_input` checks the input against `input_schema`: strict types, every required name, no unknown name, and strings of at most 16384 characters (`MAX_INPUT_STRING`). Messages name the path and never the value, and an unknown property is reported as `input: unknown property`, since its name is client text.
+- The input is redacted with the tenant's settings. An input that redaction would truncate (over 256 KiB as JSON) gets 422 instead of being stored cut, because the steps would then see a changed input. The result is encrypted into `executions.input_enc`.
+- Under a per tenant advisory lock (`runs:{tenant_id}`, held until commit), the service reads the quotas and today's usage, then inserts the execution: `origin = runtime`, PENDING, the workflow's `name`, `metadata` `{"workflow_version": n}`, a random `trace_id`, and `last_event_at` set to the creation time, which doubles as the first enqueue time.
+- After the commit it enqueues `agentops.run_workflow` with the tenant id and the execution id only, and `time_limit` set to `deadline_s + 30`. When the send fails, the route still answers 202 and logs `runtime_enqueue_failed`. The row is committed, so the runtime reaper sends it again after 5 minutes.
+
+`run_execution` in `modules/runtime/runner.py` runs it. Every dependency is passed in (database, settings, provider registry, sleep, clock), so tests drive it without Celery. No database transaction stays open across a provider or tool call. It returns the terminal status it wrote, or None when it wrote none.
+- It first claims the row from PENDING to RUNNING with `started_at` and `last_event_at`, on the condition that the tenant is live (`deleted_at IS NULL`). When 0 rows change, it returns at once and writes nothing: the message was delivered again, or the run was already started, cancelled or reaped, or the tenant was deleted.
+- It then loads the definition, decrypts the input and loads the tenant's cipher and redaction settings.
+- Steps run in list order. A branch jumps forward to its target, and the steps it skips never run.
+- Before every step attempt and every branch, it reads the status again, with the same live tenant condition. Anything but RUNNING (cancelled, reaped, tenant deleted) stops the run, and nothing more is written. Before an llm attempt, the same read loads the tenant's `allowed_providers` and checks the daily quotas.
+
+Paths in templates and branches:
+- `$query` and `${input.query}` read an input. `${steps.<id>.output}` reads a step's output, then keys of objects and indexes of lists. Nothing uses `getattr`.
+- A reference to a step that did not run (a branch skipped it), a missing key or index, or a missing optional input in a template fails the run with `invalid_reference`. The error message is `invalid reference: <path>`, the path from the definition only.
+- In a branch `if.path`, a missing input or key reads as null. A step that did not run is still `invalid_reference`.
+- A string value goes into a template as it is. Any other value goes in as compact JSON.
+- A rendered template is at most 65536 characters (`MAX_RENDERED_CHARS`, four inputs at their limit). The size is computed before the text is built, and a larger result fails the run with `template_too_large`. A step's output can be repeated in later templates, so without this cap the size would multiply at each step.
+
+Branches compare with JSON equality: `true` is not `1`, `1` equals `1.0`, and other values must have the same type and value. Each branch writes an `agent_decision` span whose attributes hold `agentops.branch_target` and `agentops.branch_matched`.
+
+Outputs: an `llm` step returns the response text. `mock_search` returns `{"count": n, "results": [...]}`: fixed results for a few known queries, none for `""`, `nothing` and `no results` (so a branch on count 0 can be tested), and otherwise a list derived from a hash of the query, which never echoes it. `template` returns its rendered `text`. The execution's output is the output of the last step that ran, redacted then encrypted into `output_enc`.
+
+Spans:
+- Each attempt writes one span, `llm_call` or `tool_call`, with its `attempt` number starting at 1, status `ok` or `error`, and the error kind in `error_type`. The rendered input (`system` and `prompt`, or the tool args) and the output are redacted with the tenant's settings, then encrypted.
+- An `llm_call` span carries `provider`, `model` and the token counts, and its cost comes from `model_prices` as at ingestion. A failed attempt reports no usage, so it is priced as zero tokens.
+- Between two attempts, a `retry` span carries the next attempt number and the attributes `agentops.error_type` and `agentops.delay_s`.
+- Each span write recomputes the execution totals from its spans in the same transaction, as ingestion does.
+- When a cancel lands while a call is in flight, that call's span is still written and the totals recomputed, because the cost was spent and the quotas must count it. The status is never overwritten.
+
+Timeouts, retries and the deadline:
+- An `llm` attempt runs under `asyncio.timeout(timeout_s)`, and `LLMRequest.timeout_s` gives the provider the same limit. A `tool` attempt runs under `asyncio.timeout(timeout_s)`. When either expires, the error kind is `timeout`.
+- A failed attempt is retried when its kind is in `retry.on` and attempts remain. `invalid_request` is never in `on`, so it always ends the run. After the last attempt, the run fails with the last kind: `rate_limited`, `timeout`, `provider_error` or `invalid_request`.
+- The delay is `backoff_s * 2**(attempt - 1) * uniform(0.5, 1)`, and at least `retry_after_s` for `rate_limited`. A delay that would reach the global deadline fails the run at once with `deadline_exceeded`. The status is read again before the `retry` span and the sleep, so a cancel that landed during the attempt gets neither.
+- `asyncio.timeout(deadline_s)` covers the whole run after the claim, and fails it with `deadline_exceeded`. A `TimeoutError` that this deadline did not raise ends as `internal_error`. The Celery `time_limit` (`deadline_s + 30`) is only a backstop, and the runtime reaper fails a RUNNING row `deadline_s + 60` s after its start.
+
+Every terminal write is an `UPDATE ... WHERE status = 'RUNNING'` that sets `ended_at` and `duration_ms`, so a cancel or a reaper always wins. COMPLETED stores the output. FAILED stores `error_type` and an encrypted message that is the fixed text `Workflow run failed: <error_type>`, or the reference path for `invalid_reference`, never provider text. Any other exception fails the run with `internal_error`, and the log line `runtime_run_failed` carries only the execution id and the error class. If even that write fails, `runtime_finish_failed` is logged and the runtime reaper fails the row after its deadline.
+
+#### Quotas
+
+Quotas guard the server's own provider keys, so only runtime executions count. They live in `tenants.quotas`, which only an owner changes (`PATCH /tenant`), and a missing or null key takes its default:
+
+| Key | Default | Refused with (`detail`) |
+| - | - | - |
+| `max_concurrent_runs` | 5 | `concurrent_runs` |
+| `max_tokens_per_day` | 1000000 | `tokens_per_day` |
+| `max_cost_usd_per_day` | 10 | `cost_usd_per_day` |
+
+- Usage (`quotas.usage`) is one query: the number of open runtime executions (PENDING or RUNNING), and the tokens and cost of runtime executions that are open or ended since 00:00 UTC today, each counted in full. A run that crosses midnight counts in full on the day it ends, so no spend escapes the window, at the price of counting its spend from before midnight a second time.
+- `POST /workflows/{id}/runs` checks all three under the per tenant lock, and a quota is exhausted once usage reaches the limit (`>=`). The answer is 429 `quota_exceeded` with the quota name in `detail`.
+- The runner checks the two daily quotas again at the start and before every llm attempt, and fails the run with `quota_exceeded`. Concurrency is checked only for a new run.
+- `DELETE /executions/{id}` answers 409 `counted_in_quota` for a runtime execution that is open or ended since 00:00 UTC, the same window, so an admin cannot lower the spend an owner capped.
+- The ended branch of the query uses the partial index `executions_runtime_ended` (migration 0008), and the open branch `executions_open_last_event`.
+
+#### Error types
+
+A FAILED runtime execution has one of these `error_type` values:
+
+| `error_type` | Written by | When |
+| - | - | - |
+| `quota_exceeded` | runner | A daily quota is used up at the start or before an llm attempt. |
+| `provider_not_allowed` | runner | The step's provider is no longer in `allowed_providers` at attempt time. |
+| `provider_not_configured` | runner | The provider is allowed, but the server holds no key for it. |
+| `invalid_reference` | runner | A path names a step that did not run, a missing key or index, or a missing optional input in a template. |
+| `template_too_large` | runner | A rendered template would pass 65536 characters. |
+| `rate_limited`, `timeout`, `provider_error`, `invalid_request` | runner | The kind of the last attempt, once no retry is left. |
+| `deadline_exceeded` | runner, runtime reaper | The global deadline expired, or a retry delay would pass it; or the row is RUNNING `deadline_s + 60` s after its start. |
+| `internal_error` | runner | Any other exception. |
+| `not_started` | runtime reaper | The row is still PENDING 1 h after its creation. |
 
 ## 4. LLM monitoring and cost
 
 ### LLM providers
 
-`modules/llm` puts every provider behind one protocol (Phase 3 step 3). Nothing calls it yet: the runtime and the `llm_judge` evaluator will, in later steps.
+`modules/llm` puts every provider behind one protocol (Phase 3 step 3). The runner calls it since step 5b, and the `llm_judge` evaluator will in Phase 5.
 
 - The `LLMProvider` protocol has a read only `name`, the canonical `gen_ai.system` value, and `async complete(request: LLMRequest) -> LLMResponse`.
 - `LLMRequest`: `model` (1 to 128 printable characters), an optional `system` prompt, `messages` (1 to 100, role `user` or `assistant`), `max_tokens` (1 to 32768, default 1024), an optional `temperature` (0 to 2) and `timeout_s` (1 to 300, default 30). Prompts must encode as UTF-8, so a lone surrogate is refused before any provider runs.
@@ -306,7 +392,7 @@ An error's `code` keeps the provider's `error.type` (or `error.code`) only when 
 
 Implementations:
 - `MockProvider(seed)` does no I/O and never sleeps. It knows `mock-small` and `mock-large`, and any other model gets `InvalidRequest`. Text, token counts and a latency between 20 and 499 ms come from a SHA-256 of the seed and the request, so the same request always gives the same answer. A marker in a prompt raises the matching error: `[mock:rate_limited]` (with `retry_after_s` null, so tests never wait), `[mock:timeout]`, `[mock:provider_error]` and `[mock:invalid_request]`. The model is checked before the markers. The output stops at `max_tokens`, with `finish_reason` `length` when cut and `stop` otherwise.
-- `OpenAICompatibleProvider` posts to `{base_url}/chat/completions` with `Authorization: Bearer`. The system prompt goes first as a `system` message. Its `name` is `AGENTOPS_OPENAI_COMPAT_SYSTEM`. The body carries `max_tokens`; newer OpenAI models expect `max_completion_tokens`, which the runtime step will check.
+- `OpenAICompatibleProvider` posts to `{base_url}/chat/completions` with `Authorization: Bearer`. The system prompt goes first as a `system` message. Its `name` is `AGENTOPS_OPENAI_COMPAT_SYSTEM`. The body carries `max_tokens`, and v1 keeps it. Newer OpenAI models expect `max_completion_tokens`; if such a model refuses the request with a 400, the run fails with `invalid_request`, which is never retried.
 - `AnthropicProvider` posts to `{base_url}/v1/messages` with `x-api-key` and `anthropic-version: 2023-06-01`. The system prompt is the top level `system` field, the text joins the `text` blocks, and `finish_reason` is `stop_reason`.
 - Each HTTP provider has its own httpx client, with no redirects, no proxy from the environment, TLS verification and a 4 MiB body cap. [security-model.md](security-model.md#llm-providers) lists these controls.
 
@@ -324,7 +410,7 @@ Configuration (server side only; a provider is configured when its key is set):
 Registry and resolution:
 - The app lifespan calls `build_registry(settings)` at startup and stores the result on `app.state.llm_providers`. The registry always holds `mock`, holds the OpenAI compatible provider under its system name when its key is set, and holds `anthropic` when that key is set. At shutdown, `close_registry` closes the HTTP clients before Redis and the database. Each startup builds fresh clients, because a closed httpx client cannot be reopened.
 - `resolve(registry, tenant_allowed_providers, name)` checks the tenant allowlist first, so a tenant cannot probe which keys the server holds. A step can name the OpenAI compatible provider by its system name (for example `groq`) or as `openai`, and both go through the allowlist entry `openai`. Any other name is checked as is. A name the allowlist lacks gets 422 `provider_not_allowed`. An unknown custom name such as `azure` can never be allowed, so it gets that code too.
-- An allowed name with no configured provider gets 422 `provider_not_configured`. Both errors are validation errors, not `LLMError`, so the retry policy never sees them.
+- An allowed name with no configured provider gets 422 `provider_not_configured`. Both errors are validation errors, not `LLMError`, so the retry policy never sees them. In a run, the runner resolves the provider before each llm attempt with a fresh allowlist, and either error fails the run with the same name as its `error_type`.
 
 Tenants and vocabulary:
 - Base URLs and credentials come only from server configuration (environment / secret store). Tenants reference providers by name. `tenants.allowed_providers` defaults to `{mock}`, and enabling an external provider is an audited owner action. Its vocabulary (`mock`, `openai`, `anthropic`) is still a code constant.
