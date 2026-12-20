@@ -71,6 +71,7 @@ EXPECTED: dict[Endpoint, tuple[str | None, str | None]] = {
     ("POST", "/api/v1/agents/{agent_id}/workflows"): ("member", None),
     ("GET", "/api/v1/agents/{agent_id}/workflows"): ("viewer", "read"),
     ("GET", "/api/v1/workflows/{workflow_id}"): ("viewer", "read"),
+    ("POST", "/api/v1/workflows/{workflow_id}/runs"): ("member", None),
 }
 
 

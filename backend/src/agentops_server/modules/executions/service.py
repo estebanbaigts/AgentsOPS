@@ -8,7 +8,7 @@ import binascii
 import json
 import os
 from collections.abc import Awaitable, Callable
-from datetime import datetime
+from datetime import UTC, datetime, time
 from decimal import Decimal, InvalidOperation
 from typing import Any, Final, cast
 from uuid import UUID
@@ -132,6 +132,10 @@ class AgentInactiveError(ConflictError):
 
 class AlreadyTerminalError(ConflictError):
     code, title = "already_terminal", "The execution already ended with another status"
+
+
+class CountedInQuotaError(ConflictError):
+    code, title = "counted_in_quota", "The run counts toward today's runtime quotas"
 
 
 class UnknownExecutionError(NotFoundError):
@@ -515,13 +519,18 @@ async def cancel(ctx: RequestContext, principal: Principal, execution_id: UUID) 
 
 
 async def delete_execution(ctx: RequestContext, principal: Principal, execution_id: UUID) -> None:
+    c = executions.c
+    by_id = and_(c.tenant_id == principal.tenant_id, c.id == execution_id)
+    # Same window as runtime quotas.usage: admins cannot lower the spend an owner capped.
+    today = datetime.combine(ctx.now.astimezone(UTC).date(), time(), UTC)
+    counted = and_(c.origin == "runtime", or_(c.status.in_(OPEN), c.ended_at >= today))
     async with ctx.db.tenant_session(principal.tenant_id) as session:
         trace_id = await session.scalar(
-            delete(executions)
-            .where(executions.c.tenant_id == principal.tenant_id, executions.c.id == execution_id)
-            .returning(executions.c.trace_id)
+            delete(executions).where(by_id, ~counted).returning(c.trace_id)
         )
         if trace_id is None:
+            if await session.scalar(select(c.id).where(by_id)) is not None:
+                raise CountedInQuotaError()
             raise NotFoundError()
         await ctx.audit(
             session,

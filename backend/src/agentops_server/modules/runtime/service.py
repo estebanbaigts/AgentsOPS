@@ -1,34 +1,47 @@
-"""Workflow versions of the caller's tenant, through the RLS bound app role."""
+"""Workflow versions and runs of the caller's tenant, through the RLS bound app role."""
 
+import os
 from collections.abc import Iterator
 from datetime import timedelta
 from typing import Any, Final
 from uuid import UUID
 
+import structlog
 from sqlalchemy import Text, cast, func, insert, select, tuple_
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from agentops_server.core.errors import ConflictError, NotFoundError, ValidationFailedError
+from agentops_server.core.errors import (
+    ConflictError,
+    NotFoundError,
+    ServiceUnavailableError,
+    ValidationFailedError,
+)
 from agentops_server.core.ids import uuid7
 from agentops_server.core.pagination import decode_cursor, split_page
-from agentops_server.db.tables import agents, tenants, workflows
+from agentops_server.db.tables import agents, executions, tenants, workflows
 from agentops_server.modules.agents.service import tenant_redaction
 from agentops_server.modules.context import RequestContext
-from agentops_server.modules.executions.service import object_keys
+from agentops_server.modules.executions.service import SUMMARY, clean, object_keys, seal
 from agentops_server.modules.llm.errors import ProviderNotAllowed
 from agentops_server.modules.llm.registry import OPENAI_ALLOWLIST_NAME
 from agentops_server.modules.runtime.definition import (
     MAX_DEFINITION_BYTES,
     LLMStep,
     WorkflowDefinition,
+    check_input,
     stored,
 )
+from agentops_server.modules.runtime.queue import enqueue, get_producer
+from agentops_server.modules.runtime.quotas import QuotaExceededError, Quotas, exhausted, usage
 from agentops_server.security.audit import AuditAction
+from agentops_server.security.data_keys import load_cipher
 from agentops_server.security.principal import Principal
-from agentops_server.security.redaction import redact
+from agentops_server.security.redaction import MARKER, MAX_FIELD_BYTES, redact
 
 MAX_WORKFLOWS_PER_TENANT: Final = 10000
+
+logger = structlog.get_logger(__name__)
 
 _SUMMARY = (
     workflows.c.id,
@@ -49,6 +62,10 @@ class WorkflowLimitError(ConflictError):
 
 class DefinitionSecretError(ValidationFailedError):
     code, title = "definition_secret", "Workflow definition must not contain secrets"
+
+
+class RuntimeUnavailableError(ServiceUnavailableError):
+    code, title = "runtime_unavailable", "Workflow runs need a broker, which is not configured"
 
 
 def _strings(value: object, path: str) -> Iterator[tuple[str, str]]:
@@ -105,6 +122,85 @@ async def lock_workflow_creation(session: AsyncSession, tenant_id: UUID) -> None
     """Held until commit, so concurrent creates see each other's versions and count."""
     key = func.hashtextextended(f"workflows:{tenant_id}", 0)
     await session.execute(select(func.pg_advisory_xact_lock(key)))
+
+
+async def lock_run_creation(session: AsyncSession, tenant_id: UUID) -> None:
+    """Held until commit, so concurrent runs see each other in the concurrency count."""
+    key = func.hashtextextended(f"runs:{tenant_id}", 0)
+    await session.execute(select(func.pg_advisory_xact_lock(key)))
+
+
+async def start_run(
+    ctx: RequestContext,
+    principal: Principal,
+    workflow_id: UUID,
+    run_input: dict[str, Any],
+    state: Any,
+) -> dict[str, Any]:
+    """A PENDING runtime execution, committed, then enqueued; state is app.state."""
+    if ctx.settings.celery_broker_url is None:
+        raise RuntimeUnavailableError()
+    tenant_id = principal.tenant_id
+    async with ctx.db.tenant_session(tenant_id) as session:
+        row = (
+            await session.execute(
+                select(
+                    workflows.c.agent_id,
+                    workflows.c.name,
+                    workflows.c.version,
+                    workflows.c.definition,
+                ).where(workflows.c.id == workflow_id, workflows.c.tenant_id == tenant_id)
+            )
+        ).one_or_none()
+        if row is None:
+            raise NotFoundError()
+        definition = WorkflowDefinition.model_validate(row.definition)
+        check_input(definition.input_schema, run_input)
+        cleaned = clean(run_input, await tenant_redaction(session, tenant_id))
+        if MARKER in cleaned:
+            # A cut input would reach the steps changed, so it is refused instead.
+            raise ValidationFailedError(f"input must be at most {MAX_FIELD_BYTES} bytes as JSON")
+        cipher = await load_cipher(session, ctx.settings, tenant_id, for_write=True)
+        await lock_run_creation(session, tenant_id)
+        quotas = Quotas.of(
+            await session.scalar(select(tenants.c.quotas).where(tenants.c.id == tenant_id))
+        )
+        refused = exhausted(quotas, await usage(session, tenant_id, ctx.now), starting=True)
+        if refused is not None:
+            raise QuotaExceededError(refused)
+        execution_id = uuid7()
+        item = (
+            await session.execute(
+                insert(executions)
+                .values(
+                    id=execution_id,
+                    tenant_id=tenant_id,
+                    agent_id=row.agent_id,
+                    workflow_id=workflow_id,
+                    trace_id=os.urandom(16).hex(),
+                    origin="runtime",
+                    name=row.name,
+                    status="PENDING",
+                    input_enc=seal(cipher, "executions", "input_enc", execution_id, cleaned),
+                    metadata={"workflow_version": row.version},
+                    # Doubles as the last enqueue time, which the pending reaper reads.
+                    last_event_at=ctx.now,
+                    cost_usd=0,
+                    created_at=ctx.now,
+                )
+                .returning(*SUMMARY)
+            )
+        ).one()
+        await session.commit()
+    try:
+        producer = get_producer(state, ctx.settings)
+        await enqueue(producer, tenant_id, execution_id, definition.deadline_s)
+    except Exception as exc:
+        # The row is committed: the pending reaper sends it again after 5 minutes.
+        logger.warning(
+            "runtime_enqueue_failed", execution_id=str(execution_id), error=type(exc).__name__
+        )
+    return dict(item._mapping)
 
 
 async def create(

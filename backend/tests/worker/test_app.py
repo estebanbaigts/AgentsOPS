@@ -12,10 +12,11 @@ from kombu.exceptions import DecodeError
 from pydantic import SecretStr, ValidationError
 
 from agentops_server.core.logging import configure_logging
+from agentops_server.modules.runtime.queue import RUN_WORKFLOW
 from agentops_server.worker import app as worker_app
 from agentops_server.worker.app import configure_worker_logging, create_celery
 from agentops_server.worker.schedule import BEAT_SCHEDULE, REAP_INTERVAL_S
-from agentops_server.worker.tasks import REAP_ABANDONED
+from agentops_server.worker.tasks import REAP_ABANDONED, REAP_RUNTIME
 from tests.conftest import offline_settings
 
 BROKER = "redis://:broker-password-value@127.0.0.1:1/15"
@@ -38,7 +39,8 @@ def test_config_values() -> None:
 
 def test_task_is_registered() -> None:
     app = create_celery(offline_settings(celery_broker_url=SecretStr(BROKER)))
-    assert REAP_ABANDONED in app.tasks
+    assert {REAP_ABANDONED, REAP_RUNTIME, RUN_WORKFLOW} <= app.tasks.keys()
+    assert RUN_WORKFLOW == "agentops.run_workflow"
 
 
 def test_missing_broker_is_refused() -> None:
@@ -89,6 +91,9 @@ def test_beat_schedule() -> None:
     assert entry["task"] == REAP_ABANDONED == "agentops.reap_abandoned_executions"
     assert entry["schedule"] == REAP_INTERVAL_S == 60
     assert 0 < entry["options"]["expires"] < REAP_INTERVAL_S
+    runtime = BEAT_SCHEDULE["reap-runtime-executions"]
+    assert runtime["task"] == REAP_RUNTIME == "agentops.reap_runtime"
+    assert (runtime["schedule"], runtime["options"]) == (REAP_INTERVAL_S, entry["options"])
     app = create_celery(offline_settings(celery_broker_url=SecretStr(BROKER)))
     assert app.conf.beat_schedule == BEAT_SCHEDULE
 

@@ -8,12 +8,14 @@ from uuid import UUID
 import pytest
 from alembic import command
 from alembic.config import Config
-from sqlalchemy import text
+from sqlalchemy import event, text
 from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession
 
+from agentops_server.core.clock import utc_now
 from agentops_server.core.ids import uuid7
 from agentops_server.db.database import Database
+from agentops_server.modules.runtime.quotas import usage
 from tests.conftest import BACKEND_DIR, insert_workflow
 
 APP_FORBIDDEN = [
@@ -191,3 +193,24 @@ async def test_migration_0007_downgrades_and_upgrades(
         await database.app_engine.dispose()
         await database.auth_engine.dispose()
     assert await _has_workflows(migrator_engine)
+
+
+async def test_quota_usage_reads_the_runtime_index(database: Database) -> None:
+    # Migration 0008: the daily quota query must not scan the tenant's sdk executions.
+    tenant_id = uuid7()
+    async with database.tenant_session(tenant_id) as session:
+        connection = await session.connection()
+        statements: list[tuple[str, Any]] = []
+
+        def record(*args: Any) -> None:
+            statements.append((args[2], args[3]))
+
+        event.listen(connection.sync_connection, "before_cursor_execute", record)
+        await usage(session, tenant_id, utc_now())
+        event.remove(connection.sync_connection, "before_cursor_execute", record)
+        statement, parameters = statements[-1]
+        await session.execute(text("SET LOCAL enable_seqscan = off"))
+        plan = "\n".join(
+            (await connection.exec_driver_sql(f"EXPLAIN {statement}", parameters)).scalars()
+        )
+    assert "executions_runtime_ended" in plan

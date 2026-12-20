@@ -1,10 +1,10 @@
-"""HTTP layer for workflows: viewers and read keys read, members create new versions."""
+"""HTTP layer for workflows: viewers and read keys read, members create versions and runs."""
 
 from typing import Annotated, Any
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Query
-from pydantic import BaseModel, ConfigDict
+from fastapi import APIRouter, Depends, Query, Request
+from pydantic import BaseModel, ConfigDict, Field
 
 from agentops_server.core.pagination import DEFAULT_LIMIT, Cursor, Limit, page
 from agentops_server.core.text import Name
@@ -22,6 +22,12 @@ class WorkflowCreate(BaseModel):
 
     name: Name
     definition: WorkflowDefinition
+
+
+class RunCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    input: dict[str, Any] = Field(default_factory=dict)
 
 
 router = APIRouter(tags=["workflows"])
@@ -53,3 +59,16 @@ async def list_workflows(
 @router.get("/workflows/{workflow_id}")
 async def get_workflow(workflow_id: UUID, principal: Viewer, ctx: Ctx) -> dict[str, Any]:
     return {"data": await service.get(ctx, principal, workflow_id)}
+
+
+@router.post("/workflows/{workflow_id}/runs", status_code=202)
+async def run_workflow(
+    workflow_id: UUID,
+    principal: Member,
+    ctx: Ctx,
+    request: Request,
+    body: RunCreate | None = None,
+) -> dict[str, Any]:
+    run_input = {} if body is None else body.input
+    item = await service.start_run(ctx, principal, workflow_id, run_input, request.app.state)
+    return {"data": item}

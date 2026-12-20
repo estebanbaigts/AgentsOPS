@@ -34,7 +34,7 @@ ARCHITECTURE_EXAMPLE = {
         tool(timeout_s=10),
         branch(then="fallback", otherwise="summarize"),
         tool("fallback", "template"),
-        llm("summarize", "Summarize ${steps.search.output} for ${steps.plan.text}"),
+        llm("summarize", "Summarize ${steps.search.output} for ${steps.plan.output}"),
     ],
 }
 
@@ -96,7 +96,7 @@ def test_defaults() -> None:
         definition(tool(), branch(equals=True), llm("yes"), llm("no")),
         definition(branch(path="input.query", equals="x"), llm("yes"), llm("no")),
         definition(branch(path="query", equals="x"), llm("yes"), llm("no")),
-        definition(tool(), branch(path="steps.search"), llm("yes"), llm("no")),
+        definition(tool(), branch(path="steps.search.output"), llm("yes"), llm("no")),
         definition(tool(timeout_s=60, args={"query": "q" * 4096})),
         definition(llm(prompt="p" * 16384, system_template="s" * 16384)),
         definition(llm(prompt="line one\nline\ttwo\r\n")),
@@ -200,6 +200,7 @@ def test_refuses_step_fields(step: dict[str, Any], field: str) -> None:
         ([tool(), branch(otherwise="search"), llm("yes")], "steps[1].else: must name a step"),
         ([tool(), branch(path="steps.later.x"), llm("yes"), llm("no"), tool("later")], "if.path"),
         ([tool(), branch(path="steps.check"), llm("yes"), llm("no")], "steps[1].if.path"),
+        ([tool(), branch(path="steps.search.count"), llm("yes"), llm("no")], "steps[1].if.path"),
         ([tool(), branch(path="input.missing"), llm("yes"), llm("no")], "steps[1].if.path"),
         ([tool(), branch(path="query.x"), llm("yes"), llm("no")], "steps[1].if.path"),
         ([tool(), branch(path="steps"), llm("yes"), llm("no")], "steps[1].if.path"),
@@ -231,6 +232,10 @@ def test_refuses_structure(steps: list[dict[str, Any]], needle: str) -> None:
         ("hello ${steps.nope.text}", "references an unknown input or a later step"),
         ("hello ${steps.later.text}", "references an unknown input or a later step"),
         ("hello ${steps.second.text}", "references an unknown input or a later step"),
+        # The runner only reads steps.<id>.output, so anything else must fail at creation.
+        ("hello ${steps.first}", "references an unknown input or a later step"),
+        ("hello ${steps.first.count}", "references an unknown input or a later step"),
+        ("hello ${steps.first.input}", "references an unknown input or a later step"),
     ],
 )
 def test_template_references(prompt: str, message: str) -> None:

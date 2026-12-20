@@ -5,10 +5,11 @@ These tests are sync on purpose: the bridge refuses to run inside a running even
 
 import asyncio
 import gc
+import json
 import logging
 import warnings
 from collections.abc import Iterator
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 import pytest
 from pydantic import SecretStr
@@ -21,10 +22,12 @@ from agentops_server.core.config import Settings
 from agentops_server.core.ids import uuid7
 from agentops_server.db.database import Database
 from agentops_server.modules.llm.providers import HTTPProvider
+from agentops_server.modules.runtime.definition import WorkflowDefinition, stored
+from agentops_server.modules.runtime.queue import RUN_WORKFLOW
 from agentops_server.worker import bridge
 from agentops_server.worker.app import create_celery
 from agentops_server.worker.bridge import Resources
-from agentops_server.worker.tasks import REAP_ABANDONED
+from agentops_server.worker.tasks import REAP_ABANDONED, REAP_RUNTIME
 
 pytestmark = pytest.mark.usefixtures("migrated")
 
@@ -140,3 +143,69 @@ def test_llm_registry_is_built_on_request_and_closed(
     for db in disposed:
         assert isinstance(db.app_engine.pool, NullPool)
         assert isinstance(db.auth_engine.pool, NullPool)
+
+
+def _pending_run(migrator_url: str, stale_tenant: str, created_at: datetime) -> str:
+    tenant_id, agent_id = stale_tenant.split("|")
+    workflow_id, execution_id = uuid7(), uuid7()
+    body = WorkflowDefinition.model_validate(
+        {
+            "steps": [
+                {
+                    "id": "plan",
+                    "type": "llm",
+                    "provider": "mock",
+                    "model": "mock-small",
+                    "prompt_template": "hello",
+                }
+            ]
+        }
+    )
+    _sql(
+        migrator_url,
+        [
+            (
+                "INSERT INTO workflows (id, tenant_id, agent_id, name, version, definition)"
+                " VALUES (:id, :t, :a, 'w', 1, CAST(:d AS jsonb))",
+                {"id": workflow_id, "t": tenant_id, "a": agent_id, "d": json.dumps(stored(body))},
+            ),
+            (
+                "INSERT INTO executions (id, tenant_id, agent_id, workflow_id, trace_id, origin,"
+                " status, last_event_at, created_at)"
+                " VALUES (:id, :t, :a, :w, :trace, 'runtime', 'PENDING', :at, :at)",
+                {
+                    "id": execution_id,
+                    "t": tenant_id,
+                    "a": agent_id,
+                    "w": workflow_id,
+                    "trace": uuid7().hex,
+                    "at": created_at,
+                },
+            ),
+        ],
+    )
+    return f"{tenant_id}|{execution_id}"
+
+
+def test_run_workflow_task_end_to_end(
+    settings: Settings, migrator_url: str, stale_tenant: str
+) -> None:
+    tenant_id, execution_id = _pending_run(migrator_url, stale_tenant, utc_now()).split("|")
+    task = create_celery(settings).tasks[RUN_WORKFLOW]
+    assert task.apply(args=[tenant_id, execution_id]).get() == "COMPLETED"
+    # A redelivered message finds the run already started and does nothing.
+    assert task.apply(args=[tenant_id, execution_id]).get() is None
+
+
+def test_reap_runtime_task_sends_with_its_own_app(
+    settings: Settings, migrator_url: str, stale_tenant: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    old = utc_now() - timedelta(minutes=10)
+    tenant_id, execution_id = _pending_run(migrator_url, stale_tenant, old).split("|")
+    app = create_celery(settings)
+    sent: list[tuple[str, list[str], int]] = []
+    monkeypatch.setattr(
+        app, "send_task", lambda name, args, time_limit: sent.append((name, args, time_limit))
+    )
+    assert app.tasks[REAP_RUNTIME].apply().get() == [1, 0]
+    assert sent == [(RUN_WORKFLOW, [tenant_id, execution_id], 150)]

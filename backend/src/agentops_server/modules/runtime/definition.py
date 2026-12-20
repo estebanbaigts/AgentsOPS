@@ -5,6 +5,7 @@ step that has not run yet, and forward only branches let every run terminate.
 """
 
 import json
+import math
 import re
 from collections.abc import Iterator
 from string import Template
@@ -22,9 +23,11 @@ from pydantic import (
     model_validator,
 )
 
+from agentops_server.core.errors import ValidationFailedError
 from agentops_server.core.text import MULTILINE_PRINTABLE, PRINTABLE
 
 MAX_DEFINITION_BYTES: Final = 65536
+MAX_INPUT_STRING: Final = 16384
 RESERVED_NAMES: Final = frozenset({"input", "steps"})
 TOOL_ARGS: Final = {"mock_search": frozenset({"query"}), "template": frozenset({"text"})}
 ARG_NAMES: Final = frozenset().union(*TOOL_ARGS.values())
@@ -190,10 +193,10 @@ def _templates(step: LLMStep | ToolStep | BranchStep) -> Iterator[tuple[str, str
 
 
 def _resolves(path: str, properties: frozenset[str], earlier: frozenset[str]) -> bool:
-    """An input property ($query or input.query) or an earlier step (steps.<id>...)."""
+    """An input property ($query or input.query) or an earlier step (steps.<id>.output...)."""
     head, *rest = path.split(".")
     if head == "steps":
-        return bool(rest) and rest[0] in earlier
+        return len(rest) >= 2 and rest[0] in earlier and rest[1] == "output"
     if head == "input":
         return len(rest) == 1 and rest[0] in properties
     # Inputs are scalars, so a dotted path under one can never resolve.
@@ -254,3 +257,38 @@ class WorkflowDefinition(_Frozen):
 def stored(definition: WorkflowDefinition) -> dict[str, Any]:
     """The normalised form kept in workflows.definition, defaults included."""
     return definition.model_dump(mode="json", by_alias=True)
+
+
+_EXPECTED: Final = {
+    "string": f"a string of at most {MAX_INPUT_STRING} characters",
+    "integer": "an integer",
+    "number": "a finite number",
+    "boolean": "a boolean",
+}
+
+
+def _type_ok(kind: str, value: object) -> bool:
+    # bool is an int subclass, so it is refused first for the numeric types.
+    if kind == "boolean":
+        return isinstance(value, bool)
+    if isinstance(value, bool):
+        return False
+    if kind == "integer":
+        return isinstance(value, int)
+    if kind == "number":
+        return isinstance(value, int) or (isinstance(value, float) and math.isfinite(value))
+    return isinstance(value, str) and len(value) <= MAX_INPUT_STRING
+
+
+def check_input(schema: InputSchema, value: dict[str, Any]) -> None:
+    """Strict types, every required name, no unknown name; errors name the path, never the value."""
+    if not value.keys() <= schema.properties.keys():
+        # The unknown name is client text, so it stays out of the message.
+        raise ValidationFailedError("input: unknown property")
+    for name in schema.required:
+        if name not in value:
+            raise ValidationFailedError(f"input.{name}: required")
+    for name, item in value.items():
+        kind = schema.properties[name].type
+        if not _type_ok(kind, item):
+            raise ValidationFailedError(f"input.{name}: must be {_EXPECTED[kind]}")
