@@ -6,7 +6,7 @@ AgentOps est une plateforme d'observabilité, d'évaluation et de fiabilité pou
 
 ## État
 
-La phase 1 (architecture) est approuvée. La phase 2 (fondations du backend) est terminée, en attente du point de contrôle de fin de phase. La phase 3 (observabilité et moteur d'exécution) est terminée, elle aussi en attente du point de contrôle de fin de phase : les prix des modèles, la recherche de coût, l'analytique, les fournisseurs LLM, le worker Celery avec la tâche de nettoyage des exécutions abandonnées et le moteur d'exécution (les définitions de workflows, puis les lancements avec leurs quotas et leurs tâches de nettoyage) sont faits, et le jalon de sécurité 5 est validé. La phase 4, le SDK Python, vient ensuite. Cette section ne liste que ce qui est implémenté et validé, et elle est mise à jour à la fin de chaque phase.
+La phase 1 (architecture) est approuvée. La phase 2 (fondations du backend) est terminée, en attente du point de contrôle de fin de phase. La phase 3 (observabilité et moteur d'exécution) est terminée, et l'utilisateur a approuvé son point de contrôle le 2026-12-20 : les prix des modèles, la recherche de coût, l'analytique, les fournisseurs LLM, le worker Celery avec la tâche de nettoyage des exécutions abandonnées et le moteur d'exécution (les définitions de workflows, puis les lancements avec leurs quotas et leurs tâches de nettoyage) sont faits, et le jalon de sécurité 5 est validé. La phase 4, le SDK Python, est en cours : le cœur du SDK (étape 1) est fait et sa revue de sécurité est validée, et le transport qui envoie les données arrive à l'étape 2. Cette section ne liste que ce qui est implémenté et validé, et elle est mise à jour à la fin de chaque phase.
 
 | Domaine | État |
 | - | - |
@@ -22,7 +22,9 @@ La phase 1 (architecture) est approuvée. La phase 2 (fondations du backend) est
 | Backend : worker Celery, beat et nettoyage des exécutions abandonnées | Implémenté et testé (1271 tests, 95 % de couverture) |
 | Backend : définitions de workflows du moteur d'exécution (étape 5a) | Implémenté et testé (1442 tests, 95 % de couverture) |
 | Backend : lancements de workflows, runner, quotas et nettoyage du moteur d'exécution (étape 5b) | Implémenté et testé (1544 tests, 95 % de couverture) |
-| SDK, frontend, infra | Non démarré |
+| SDK : cœur (traces, spans, `llm_call`, `log_event`, sérialisation, masquage côté client), phase 4 étape 1 | Implémenté et testé (158 tests SDK, 99 % de couverture ; 101 tests de contrat côté backend, 1645 tests backend au total) |
+| SDK : transport et intégration (étapes 2 et 3) | Non démarré |
+| Frontend, infra | Non démarré |
 
 ## Documentation
 
@@ -34,6 +36,7 @@ La phase 1 (architecture) est approuvée. La phase 2 (fondations du backend) est
 - [Revue d'architecture de la phase 1](docs/reviews/phase-1-architecture-review.md)
 - [Revue de sécurité de la phase 2](docs/reviews/phase-2-security-review.md)
 - [Revue de sécurité de la phase 3](docs/reviews/phase-3-security-review.md)
+- [Revue de sécurité de la phase 4](docs/reviews/phase-4-security-review.md)
 - [Feuille de route](docs/roadmap.md)
 - [Journal de développement](docs/DEVLOG.md)
 

@@ -1,0 +1,68 @@
+# Phase 4 : revue de sécurité
+
+Ce document couvre la revue de sécurité de la Phase 4, le SDK Python. La Phase 4 n'a pas de jalon numéroté dans [security-model.md](../security-model.md#jalons-de-revue-de-sécurité), mais chaque étape passe la même revue qu'un jalon : l'étape 1 (cœur du SDK), l'étape 2 (transport) et l'étape 3 (intégration contre le vrai backend). La revue se ferme avec l'étape 3.
+
+## Étape 1 : cœur du SDK
+
+Date : 2026-12-20
+
+### Périmètre
+
+Étape 1 de la Phase 4 : le package `sdk/` (`pyproject.toml`, `uv.lock` et `src/agentops` : `client.py`, `trace.py`, `context.py`, `ids.py`, `serialize.py`, `redaction.py`, `events.py` et `queue.py`), ses tests dans `sdk/tests`, et les tests de contrat côté backend dans `backend/tests/sdk_contract` (`test_ingest_contract.py` et `test_redaction_parity.py`). Aucune dépendance n'a été ajoutée au backend. Pas encore commité.
+
+Rien n'est encore envoyé. Le transport, ses nouvelles tentatives et le découpage sur 413 arrivent à l'étape 2.
+
+### Méthode
+
+Trois relecteurs ont travaillé chacun sous un seul angle : le contrat du serveur, la sécurité et la robustesse. Ils ont signalé 16 constats, qui se ramènent à 15 problèmes distincts, puisque les angles sécurité et robustesse ont relevé le même. Sept sont majeurs et aucun n'est critique. Le correcteur a écrit un test de non-régression pour chaque constat et l'a vu échouer sur l'ancien code avant le correctif. La seule exception est le test backend `test_hostile_values_are_still_accepted`, qui n'a pas tourné contre l'ancien SDK ; il couvre les cas que les relecteurs ont prouvés avec du code jetable.
+
+Le contrôle final a lancé ruff, ruff format check, mypy strict, la vérification du lockfile uv et la suite sous couverture dans `sdk/`, sur Python 3.15.2 et sur 3.10 (149 tests à ce moment-là), puis les mêmes vérifications et toute la suite backend (1645 tests). Il a mesuré environ 47 µs par span avec `redact=True` et un payload réaliste. Il a ensuite désactivé chaque règle dans une copie jetable du SDK, 93 mutants côté SDK plus quelques autres côté backend, et a lancé la suite du SDK et, quand c'était utile, la suite de contrat du backend. La plupart des correctifs et les règles centrales ont été détectés, entre autres les vérifications de la clé et la clé dans les logs, le garde-fou sur le HTTP non sécurisé, le loopback par préfixe et par casse, les userinfo, les exceptions avalées ou enveloppées, la liaison du contexte (une variable globale fait échouer `gather`), l'appariement, les spans ouverts fermés en `unset`, le masquage avant la troncature, le plafond de 256 KiB, le comptage des éléments abandonnés par la file, l'annulation, le span d'erreur, les cycles, la profondeur, NaN, les bytes, les bornes numériques et les vérifications de parité. Les survivants qui étaient de vrais trous dans les tests sont devenus cinq des constats du contrôle : la clé dans `repr`, les secrets dans les noms, les surrogates dans les messages d'erreur, la moitié du correctif sur la fermeture dans le désordre et les constantes de parité. Six mutants étaient équivalents. Un autre a survécu sans être un défaut : remplacer `put_nowait` par `put(timeout=0.01)` passe tous les tests, donc aucun test ne prouve que l'appel ne bloque jamais. Des sondes contre un vrai `POST /api/v1/ingest` ont confirmé deux autres problèmes. Le contrôle a validé l'étape avec 8 constats mineurs.
+
+Les correctifs du contrôle final ont fermé les 8. Chaque test de non-régression échouait sur l'ancien code, ou sous le mutant qu'il vise, et chaque mutant a été retiré après son passage.
+
+### Constats
+
+| Gravité | Problème | Résultat |
+| - | - | - |
+| Majeur | Le SDK envoyait des valeurs que le serveur refuse : NUL dans les métadonnées ou les attributs, surrogates isolés, et secrets utilisés comme clés de dict. Sur l'élément d'exécution, une seule mauvaise valeur faisait répondre `unknown_execution` au serveur pour chaque span suivant et pour la clôture, donc toute la trace était perdue. | Corrigé. Une passe de nettoyage, lancée seulement quand le texte JSON montre un problème, remplace les surrogates isolés partout et NUL dans les métadonnées et les attributs. Le texte des erreurs remplace aussi les surrogates. Avec le masquage actif, une clé qui contient un secret devient le marqueur, suivi de ` #n` pour garder des clés uniques, y compris dans le JSON contenu dans des chaînes. |
+| Majeur | Les noms des traces, des spans, de `llm_call` et de `log_event` partaient tels quels, alors que le serveur exige 1 à 100 caractères imprimables après nettoyage des espaces de bord. Un nom vide, un caractère de contrôle, un nom trop long ou une valeur qui n'est pas une chaîne faisait rejeter l'élément. | Corrigé. `clean_name` retire les caractères non imprimables et les surrogates, masque les secrets, nettoie les espaces de bord, coupe à 100 caractères et se replie sur `"unnamed"`. Un nom de trace vide est retiré, et un `agent_name` invalide donne une trace factice avec un WARNING. |
+| Majeur | Les attributs allaient sur l'élément de début et sur celui de fin, et le serveur garde la première valeur stockée pour une clé : un `set_attribute` après le début, ou les attributs d'un `tool_result` qui ferme un appel, étaient perdus. | Corrigé. Les attributs ne vont que sur l'élément qui termine le span. |
+| Majeur | Le repr d'un objet simple était coupé à 1000 caractères avant le masquage : un identifiant à cheval sur la coupe perdait sa fin, ne correspondait plus aux détecteurs et partait en clair. | Corrigé. Un repr long est masqué avant d'être coupé. |
+| Majeur | Les NamedTuples devenaient de simples listes et perdaient le nom de leurs champs, donc le masquage par clé (`password`, `token`, `session`...) ne pouvait jamais s'y appliquer. | Corrigé pour NamedTuple et `SimpleNamespace`, qui passent maintenant par leur forme dict. Les objets simples passent toujours par `repr`, avec les seuls détecteurs. |
+| Majeur | `to_json()`, documenté comme ne levant jamais d'exception, pouvait en lever : un entier de plus de 4300 chiffres, une sous-classe de liste dont `__iter__` lève une exception, un `__getattr__` qui en lève une. | Corrigé. Chaque nœud se replie sur son repr en cas d'erreur, les entiers de plus de 14000 bits deviennent un marqueur, les sous-classes de float passent par `float()`, et `prepare` dans son ensemble se replie sur `[agentops:unrepresentable]`. |
+| Majeur | La détection des cycles ne regardait que les ancêtres et rien ne bornait le total : des sous-listes partagées comme `x = [x, x]` répété n fois se développaient en 2^n nœuds et bloquaient l'hôte. | Corrigé. Un budget de 200000 nœuds arrête les conteneurs sur `[agentops:max_nodes]`. Le test bloquait sur l'ancien code. |
+| Mineur | Quand des spans se fermaient dans le désordre, la remise à zéro rétablissait un span déjà fermé, et chaque span suivant le prenait pour parent. | Corrigé. Un span ne remet le contexte à zéro que s'il est le span courant, puis remonte jusqu'à l'ancêtre ouvert le plus proche. |
+| Mineur | Un générateur arrêté plus tôt par son consommateur levait `GeneratorExit`, enregistré comme une erreur avec une stack, et la trace finissait en FAILED. | Corrigé. Le span se termine en `ok` et la trace en COMPLETED, sans span d'erreur. |
+| Mineur | Le plafond de 256 KiB était mesuré sur du JSON compact, alors que le serveur mesure les métadonnées et les attributs avec l'espacement de jsonb et les flottants en virgule fixe : des valeurs que le SDK laissait passer étaient coupées par le serveur. | Corrigé. Les métadonnées et les attributs sont mesurés avec `", "` et `": "`, plus le surcoût de la virgule fixe quand un exposant apparaît. |
+| Mineur | Un `latency_ms` fini mais énorme levait `OverflowError`, et tout le `llm_call` était abandonné avec ses tokens et son coût. | Corrigé. La latence est plafonnée à 7 jours. |
+| Mineur | `repr(client)` et `client.endpoint` montraient l'endpoint brut, identifiants et `?token=` compris, même quand le garde-fou l'avait refusé. Les angles sécurité et robustesse l'ont tous deux signalé. | Corrigé. `endpoint` n'est défini qu'après validation et vaut `''` sinon, y compris sur un client désactivé pour une autre raison. |
+| Mineur | Le garde-fou vérifiait l'URL après que `urlsplit` avait retiré sans rien dire la tabulation, CR et LF, mais gardait la chaîne brute : un tel endpoint passait pour du loopback. | Corrigé. Tout caractère de 0x00 à 0x20, ou 0x7f, est refusé avant le parsing, avec une ERROR. |
+| Mineur | Environ 150 µs par span avec un payload réaliste et `redact=True`, trois fois le budget de 50 µs, presque entièrement dans 14 recherches regex par chaîne. | Corrigé. `classify` est mis en cache, les chaînes de moins de 13 caractères sautent les détecteurs, et un préfiltre (des indices littéraux plus 4 regex sans risque de retour arrière) passe en premier ; les tests de parité montrent les mêmes résultats. 60 à 66 µs dans le passage du correcteur, environ 47 µs au contrôle final. |
+| Mineur | Entrer deux fois dans le même span écrasait son jeton de contexte, laissait le span courant pointer vers un span fermé et dupliquait des éléments. | Corrigé. Une deuxième entrée est ignorée avec un WARNING, et sa sortie ne fait rien. |
+| Mineur (contrôle final) | `error.type` était le nom brut de la classe. Un nom vide ou blanc, ou qui contenait un saut de ligne ou un contrôle bidi, faisait rejeter la fin du span et la clôture, et l'exécution restait en RUNNING jusqu'à la tâche de nettoyage. | Corrigé. Le type perd les caractères qu'un nom perd, sans masquage, puis est nettoyé de ses espaces de bord et coupé à 128 caractères, avec `"Error"` en repli. Le chemin d'erreur de `llm_call` passe par le même code. |
+| Mineur (contrôle final) | `agent_id` n'était pas validé. Une valeur qui n'est pas un UUID faisait rejeter l'élément d'exécution, puis chaque élément de la trace avec `unknown_execution`, sans aucun WARNING. | Corrigé. Il est lu comme un UUID, et une mauvaise valeur donne une trace factice avec un WARNING. |
+| Mineur (contrôle final) | Le test de la clé dans `repr`, `str` et les logs utilisait un endpoint refusé : le client était désactivé et ne gardait jamais la clé. Un `repr` qui affichait la clé passait tous les tests. | Corrigé. Le test utilise un client actif et échoue sous ce mutant. |
+| Mineur (contrôle final) | Aucun test ne couvrait le masquage des secrets dans les noms. Le retirer laissait tout passer, alors que le serveur rejette un tel nom. | Corrigé. Un nom qui contient un secret figure dans le test des noms du SDK et dans le test backend des valeurs hostiles, et les deux échouent sous le mutant. |
+| Mineur (contrôle final) | Aucun test ne levait d'exception dont le message contient un surrogate isolé. Sans le remplacement, `_close` et `_finish` échouaient avec `UnicodeDecodeError` et la clôture était perdue. | Corrigé. Un nouveau test lève `ValueError("caf\udce9")` dans un span et dans une trace, puis vérifie les deux clôtures FAILED et les stacks. |
+| Mineur (contrôle final) | Seule la moitié remontée du correctif sur la fermeture dans le désordre était testée. Sans la vérification du span courant, fermer un span externe remettait le contexte à zéro sous un span interne encore ouvert. | Corrigé. Le test ouvre un span entre les deux sorties et vérifie que son parent est le span interne. |
+| Mineur (contrôle final) | Le test de parité ne comparait que la liste de blocage et les motifs des détecteurs. Les constantes scalaires pouvaient dériver avec tous les tests au vert. | Corrigé. Il compare aussi `_BENIGN_SUFFIXES`, `_CONTEXT_WORDS`, `_CONTEXT_CHARS`, `_MIN_ENTROPY`, `_CUT_TOKEN_CHARS`, `_CUT_TOKEN.pattern`, `MAX_STRING_SCAN_BYTES` et `MAX_DEPTH`. |
+| Mineur (contrôle final) | `test_redaction_parity.py` contenait la clé d'exemple AWS en littéral, contre la règle qui veut que les faux secrets des tests soient construits par concaténation. | Corrigé. Elle vaut maintenant `"AKIA" + "IOSFODNN7EXAMPLE"`, et un grep ne trouve aucune clé AWS ou Stripe en littéral dans les tests du SDK et de contrat. |
+
+### Verdict
+
+L'étape 1 (cœur du SDK) est validée : aucun constat critique, et aucun constat majeur encore ouvert. La revue de la Phase 4 reste ouverte jusqu'à l'étape 3.
+
+Tests à la fin de l'étape : 158 tests SDK réussis sur Python 3.15.2 et sur 3.10, 99 % de couverture de `src/agentops` ; 1645 tests backend réussis, dont 101 dans `tests/sdk_contract` ; ruff, ruff format check et mypy strict sans erreur sur les deux packages.
+
+### Risques résiduels
+
+- Rien n'est encore envoyé. `flush()` et `shutdown()` ne font rien, donc un client utilisé avant l'étape 2 remplit sa file puis abandonne des éléments.
+- Un secret contenu dans `agent_name` n'est pas masqué : le serveur refuse l'élément d'exécution et perd la trace.
+- Les objets simples passent par `repr`, donc le masquage par clé ne voit jamais leurs champs.
+- Les règles embarquées sont seulement celles par défaut du serveur : pas de détection des emails ni des numéros de téléphone, pas de clés propres au tenant.
+- Aucun test ne prouve que la mise en file ne bloque jamais.
+- `test_vendored_detectors_stay_linear_on_one_mib` a échoué une fois lors d'un passage complet sur une machine chargée, puis a réussi seul et dans trois autres passages complets. C'est un test de temps.
+- Les tests de contrat côté backend trouvent le SDK dans `../sdk/src` par chemin relatif, donc déplacer le SDK les casse.
+- Le script de mutation complet n'a pas été relancé après les correctifs du contrôle final.
+
+La liste complète se trouve dans [security-model.md § Limites connues et risques résiduels](../security-model.md#limites-connues-et-risques-résiduels).

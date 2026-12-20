@@ -1,0 +1,68 @@
+# Phase 4: Security review
+
+This document covers the security review of Phase 4, the Python SDK. Phase 4 has no numbered gate in [security-model.md](../security-model.md#security-review-gates), but each step gets the same review as a gate: step 1 (SDK core), step 2 (transport) and step 3 (integration against the real backend). The review closes with step 3.
+
+## Step 1: SDK core
+
+Date: 2026-12-20
+
+### Scope
+
+Phase 4 step 1: the `sdk/` package (`pyproject.toml`, `uv.lock` and `src/agentops`: `client.py`, `trace.py`, `context.py`, `ids.py`, `serialize.py`, `redaction.py`, `events.py` and `queue.py`), its tests in `sdk/tests`, and the backend contract tests in `backend/tests/sdk_contract` (`test_ingest_contract.py` and `test_redaction_parity.py`). No dependency was added to the backend. Not committed yet.
+
+Nothing is sent yet. The transport, its retries and 413 splitting come in step 2.
+
+### Method
+
+Three reviewers worked with one lens each: the server contract, security and robustness. They reported 16 findings, which come down to 15 distinct problems, since the security and robustness lenses raised the same one. Seven are major and none is critical. The fixer wrote a regression test for each finding and saw it fail on the old code before the fix. The one exception is the backend test `test_hostile_values_are_still_accepted`, which was not run against the old SDK; it covers the cases the reviewers proved with scratch code.
+
+The final gate ran ruff, the ruff format check, strict mypy, the uv lockfile check and the suite under coverage in `sdk/`, on Python 3.15.2 and on 3.10 (149 tests at the time), then the same checks and the full backend suite (1645 tests). It measured about 47 µs per span with `redact=True` and a realistic payload. It then disabled each rule in a scratch copy of the SDK, 93 mutants on the SDK side plus extras on the backend side, and ran the SDK suite and, where relevant, the backend contract suite. Most fixes and the core rules were caught, among them the key checks and the key in logs, the insecure guard, loopback by prefix and by case, userinfo, swallowed or wrapped exceptions, the context binding (a global fails `gather`), pairing, open spans closed `unset`, redaction before truncation, the 256 KiB cap, queue drop counting, cancel, the error span, cycles, depth, NaN, bytes, numeric bounds and the parity checks. The survivors that were real test gaps became five of the gate's findings: the key in `repr`, secrets in names, surrogates in error messages, half of the out of order fix and the parity constants. Six mutants were equivalent. One more survived without being a defect: replacing `put_nowait` with `put(timeout=0.01)` passes every test, so no test proves the call never blocks. Probes against a real `POST /api/v1/ingest` confirmed two more problems. The gate passed the step with 8 minor findings.
+
+The gate fixes closed all 8. Each regression test failed on the old code, or under the mutant it targets, and each mutant was removed after its run.
+
+### Findings
+
+| Severity | Problem | Outcome |
+| - | - | - |
+| Major | The SDK sent values the server refuses: NUL in metadata or attributes, lone surrogates, and secrets used as dict keys. On the execution item, one bad value made the server answer `unknown_execution` for every later span and the completion, so the whole trace was lost. | Fixed. One scrub pass, run only when the JSON text shows a problem, replaces lone surrogates everywhere and NUL in metadata and attributes. Error text replaces surrogates too. With redaction on, a key that holds a secret becomes the marker, with ` #n` to keep keys unique, inside JSON held in strings as well. |
+| Major | Trace, span, `llm_call` and `log_event` names were sent as given, while the server needs 1 to 100 printable chars after stripping. An empty name, a control character, a long name or a non string got the item rejected. | Fixed. `clean_name` removes non printable chars and surrogates, redacts secrets, strips, cuts to 100 chars and falls back to `"unnamed"`. An empty trace name is dropped, and an invalid `agent_name` gives a dummy trace with one WARNING. |
+| Major | Attributes went on the start and the end item, and the server keeps the first value stored for a key, so `set_attribute` after the start, or attributes on a `tool_result` closer, were lost. | Fixed. Attributes go only on the item that ends the span. |
+| Major | The repr of a plain object was cut at 1000 chars before redaction, so a credential across the cut lost its tail, no longer matched the detectors and went out in clear. | Fixed. A long repr is redacted before it is cut. |
+| Major | NamedTuples became bare lists and lost their field names, so key redaction (`password`, `token`, `session`...) could never apply to them. | Fixed for NamedTuple and `SimpleNamespace`, which now use their dict form. Plain objects still go through `repr`, with the detectors only. |
+| Major | `to_json()`, documented as never raising, could raise: an int over 4300 digits, a list subclass whose `__iter__` raises, a `__getattr__` that raises. | Fixed. Each node falls back to its repr on any error, ints over 14000 bits become a marker, float subclasses go through `float()`, and `prepare` as a whole falls back to `[agentops:unrepresentable]`. |
+| Major | Cycle detection looked only at ancestors and nothing bounded the total, so shared sublists such as `x = [x, x]` repeated n times expanded into 2^n nodes and hung the host. | Fixed. A budget of 200000 nodes stops containers with `[agentops:max_nodes]`. The test hung on the old code. |
+| Minor | When spans closed out of order, the reset put back a span already closed, and every later span got it as parent. | Fixed. A span resets the context only when it is the current one, then walks up to the nearest open ancestor. |
+| Minor | A generator stopped early by its consumer raised `GeneratorExit`, recorded as an error with a stack, and the trace ended FAILED. | Fixed. The span ends `ok` and the trace COMPLETED, with no error span. |
+| Minor | The 256 KiB cap was measured on compact JSON, while the server measures metadata and attributes with jsonb spacing and floats in fixed point, so values the SDK passed were cut by the server. | Fixed. Metadata and attributes are measured with `", "` and `": "`, plus the fixed point overhead when an exponent appears. |
+| Minor | A huge finite `latency_ms` raised `OverflowError`, and the whole `llm_call` was dropped with its tokens and cost. | Fixed. Latency is clamped to 7 days. |
+| Minor | `repr(client)` and `client.endpoint` showed the raw endpoint, credentials and `?token=` included, even when the guard had refused it. The security and robustness lenses both reported it. | Fixed. `endpoint` is set only after validation and is `''` otherwise, also on a client disabled for another reason. |
+| Minor | The guard checked the URL after `urlsplit` had silently dropped tab, CR and LF, but stored the raw string, so such an endpoint passed as loopback. | Fixed. Any char from 0x00 to 0x20, or 0x7f, is refused before parsing, with one ERROR. |
+| Minor | About 150 µs per span with a realistic payload and `redact=True`, three times the 50 µs budget, almost all of it in 14 regex searches per string. | Fixed. `classify` is cached, strings under 13 chars skip the detectors, and a prefilter (literal hints plus 4 regexes with no backtracking risk) runs first; the parity tests show the same results. 60 to 66 µs in the fixer's run, about 47 µs in the final gate. |
+| Minor | Entering the same span twice overwrote its context token, left the current span pointed at a closed span and duplicated items. | Fixed. A second enter is ignored with one WARNING, and its exit does nothing. |
+| Minor (final gate) | `error.type` was the raw class name. An empty or blank name, or one with a newline or a bidi control, got the span end and the completion rejected, and the execution stayed RUNNING until the reaper. | Fixed. The type loses the chars a name loses, without redaction, then is stripped and cut to 128 chars, with `"Error"` as fallback. The `llm_call` error path goes through the same code. |
+| Minor (final gate) | `agent_id` was not validated. A non UUID got the execution item rejected, then every item of the trace as `unknown_execution`, with no WARNING. | Fixed. It is parsed as a UUID, and a bad value gives a dummy trace with one WARNING. |
+| Minor (final gate) | The test for the key in `repr`, `str` and logs used a refused endpoint, so the client was disabled and never stored the key. A `repr` that printed the key passed every test. | Fixed. The test uses an enabled client and fails under that mutant. |
+| Minor (final gate) | No test covered the redaction of secrets in names. Removing it passed everything, while the server rejects such a name. | Fixed. A name holding a secret is in the SDK name test and in the backend hostile values test, and both fail under the mutant. |
+| Minor (final gate) | No test raised an exception whose message holds a lone surrogate. Without the replacement, `_close` and `_finish` failed with `UnicodeDecodeError` and the completion was lost. | Fixed. A new test raises `ValueError("caf\udce9")` in a span and in a trace and checks both FAILED completions and the stacks. |
+| Minor (final gate) | Only the walk up half of the out of order fix was tested. Without the current span check, closing an outer span reset the context under an inner one that was still open. | Fixed. The test opens a span between the two exits and checks that its parent is the inner span. |
+| Minor (final gate) | The parity test compared only the denylist and the detector patterns. The scalar constants could drift with every test green. | Fixed. It also compares `_BENIGN_SUFFIXES`, `_CONTEXT_WORDS`, `_CONTEXT_CHARS`, `_MIN_ENTROPY`, `_CUT_TOKEN_CHARS`, `_CUT_TOKEN.pattern`, `MAX_STRING_SCAN_BYTES` and `MAX_DEPTH`. |
+| Minor (final gate) | `test_redaction_parity.py` held the literal AWS example key, against the rule that fake secrets in tests are built by concatenation. | Fixed. It is now `"AKIA" + "IOSFODNN7EXAMPLE"`, and a grep finds no AWS or Stripe key literal in the SDK and contract tests. |
+
+### Verdict
+
+Step 1 (SDK core) passes: no critical finding, and no major finding is still open. The Phase 4 review stays open until step 3.
+
+Tests at the end of the step: 158 SDK tests passing on Python 3.15.2 and on 3.10, 99% coverage of `src/agentops`; 1645 backend tests passing, 101 of them in `tests/sdk_contract`; ruff, ruff format check and strict mypy clean on both packages.
+
+### Residual risks
+
+- Nothing is sent yet. `flush()` and `shutdown()` do nothing, so a client used before step 2 fills its queue and then drops items.
+- A secret inside `agent_name` is not redacted, so the server refuses the execution item and loses the trace.
+- Plain objects go through `repr`, so key redaction never sees their fields.
+- The vendored rules are the server defaults only: no email or phone detection and no tenant keys.
+- No test proves that enqueueing never blocks.
+- `test_vendored_detectors_stay_linear_on_one_mib` failed once in a full run on a busy machine, then passed alone and in three more full runs. It is a timing test.
+- The backend contract tests find the SDK at `../sdk/src` by relative path, so moving the SDK breaks them.
+- The full mutation script was not rerun after the gate fixes.
+
+The full list is in [security-model.md § Known limitations and residual risks](../security-model.md#known-limitations-and-residual-risks).

@@ -64,6 +64,13 @@ Le masquage s'exécute dans `security/redaction` avant la troncature, le chiffre
 
 Le masqueur renvoie des compteurs par classe, stockés dans `agentops.redactions` parmi les attributs du span : l'utilisateur voit que quelque chose a été retiré sans voir quoi. Le masquage couvre les entrées et sorties LLM, les arguments et résultats d'outils, l'entrée, la sortie et les métadonnées des exécutions, les messages d'exception et les stack traces, les attributs de span, les payloads de notification d'alerte et les enregistrements de logs.
 
+### Côté client du SDK
+Le SDK Python de `sdk/` tourne dans le processus du client : le serveur traite donc tout ce qu'il envoie comme non fiable et le masque de nouveau. Les contrôles propres au SDK empêchent les secrets de quitter le processus et gardent ses éléments dans ce que le serveur accepte (détails dans [sdk-design.md](sdk-design.md)) :
+- Masquage. Avec `redact=True`, la valeur par défaut, chaque entrée, sortie, métadonnée, valeur d'attribut, message d'erreur, stack trace, et chaque nom de trace, de span et d'événement passe par une copie embarquée des règles par défaut du serveur avant d'être mis en file : la liste de blocage des clés et les détecteurs d'identifiants, avec le JSON contenu dans des chaînes masqué récursivement. Le masquage passe avant le plafond de 256 KiB, et un `repr` long est masqué avant d'être coupé à 1000 caractères, pour qu'un secret coupé en deux ne puisse pas échapper aux détecteurs. Les NamedTuples, les dataclasses, `SimpleNamespace` et les modèles pydantic sont d'abord transformés en dicts, pour que le masquage par clé voie leurs champs. Une clé de dict qui contient un secret devient le marqueur de masquage, puisque le serveur refuse un secret dans une clé. `backend/tests/sdk_contract/test_redaction_parity.py` compare les règles et les constantes embarquées avec celles du serveur, et fait passer les cas de masquage du serveur dans les deux.
+- Clé d'API. Elle vient de l'argument `api_key` ou de `AGENTOPS_API_KEY` et doit correspondre à `aok_<prefix>_<secret>`. Une clé absente ou mal formée désactive le client avec un WARNING qui ne montre jamais la valeur. La clé n'est conservée que sur un client actif, et elle n'apparaît jamais dans `repr`, `str` ni dans les logs.
+- Garde-fou sur l'endpoint. Le client est désactivé avec une ERROR quand l'endpoint contient un espace ou un caractère de contrôle (vérifié avant `urlsplit`, qui retire sans rien dire la tabulation, CR et LF), ne se parse pas, n'est pas en `http` ou `https` avec un hôte, contient des identifiants, ou porte une query ou un fragment. Le `http://` en clair est refusé sauf si l'hôte est exactement `localhost`, `127.0.0.1` ou `::1`, ou si `allow_insecure=True` est défini, ce qui journalise un WARNING. `client.endpoint` n'est défini qu'une fois l'endpoint accepté, donc les identifiants d'un endpoint refusé n'atteignent jamais `repr` ni l'attribut.
+- Aucune exception levée. Les pannes du SDK journalisent un WARNING par type, jamais le payload, et l'opération est sautée. La sérialisation a un budget de nœuds (200000), une limite de profondeur (32) et un repli sur `repr` nœud par nœud : une valeur hostile ou énorme ne peut ni bloquer ni faire planter l'hôte. Les exceptions de l'utilisateur sont relancées telles quelles.
+
 ### Traces d'exécution
 Chaque valeur portée par une exécution, un span ou une clôture passe par ces étapes, dans cet ordre :
 1. Validation du schéma : types, plages et noms imprimables.
@@ -119,7 +126,7 @@ Un lancement dépense les clés de fournisseurs du serveur pour le compte d'un t
 - Le chiffrement des volumes et des sauvegardes est à la charge de celui qui déploie, comme l'indique le guide de déploiement.
 
 ### Chiffrement en transit
-Caddy termine TLS, avec des certificats automatiques en production et sa CA interne en local. Le SDK refuse le HTTP en clair, sauf vers des hôtes loopback. Le trafic Postgres et Redis reste sur le réseau Docker interne, et `sslmode=verify-full` est pris en charge pour les bases managées.
+Caddy termine TLS, avec des certificats automatiques en production et sa CA interne en local. Le SDK refuse le HTTP en clair, sauf vers des hôtes loopback ou si `allow_insecure=True` est défini (voir [Côté client du SDK](#côté-client-du-sdk)). Le trafic Postgres et Redis reste sur le réseau Docker interne, et `sslmode=verify-full` est pris en charge pour les bases managées.
 
 ### Fournisseurs LLM
 La couche des fournisseurs (`modules/llm`, voir [architecture.md](architecture.md#fournisseurs-llm)) détient les clés de fournisseur du serveur et envoie les prompts des tenants hors du réseau. Ses contrôles :
@@ -207,6 +214,8 @@ Chaque phase a un document de revue dans `docs/reviews/`. Il couvre les jalons a
 5. Intégrations LLM externes (Phase 3), revues en trois parties à mesure que sont arrivées les étapes qui appellent les fournisseurs, et validées avec l'étape 5b : voir [reviews/phase-3-security-review.md](reviews/phase-3-security-review.md)
 6. Déploiement en production (Phase 7), avec un scan de base OWASP ZAP contre la stack en fonctionnement
 
+La phase 4 (SDK) n'ajoute pas de jalon numéroté, mais elle passe la même revue, étape par étape, dans [reviews/phase-4-security-review.md](reviews/phase-4-security-review.md). L'étape 1 (cœur du SDK) est validée, et la revue se ferme avec l'étape 3.
+
 Un constat critique bloque la phase.
 
 ## Limites connues et risques résiduels
@@ -215,7 +224,10 @@ Un constat critique bloque la phase.
 - La clé maîtresse réside dans l'environnement du processus : un hôte API ou worker compromis peut déchiffrer les données. L'intégration d'un KMS viendra plus tard.
 - Les membres de rôle `viewer` voient les payloads déchiffrés, faute de permissions au niveau des champs pour l'instant.
 - Quand Redis est indisponible, la limitation de débit échoue en mode fermé sur les compartiments d'authentification (503 `rate_limiter_unavailable`) et en mode ouvert sur les compartiments avant authentification et par principal, pour ne pas perdre de télémétrie. La limite d'analytique par tenant échoue aussi en mode ouvert, et c'est alors le plafond de 8 par processus qui borne la charge.
-- Le masquage côté SDK s'exécute dans le processus du client, et le serveur ne peut pas l'imposer.
+- Le masquage côté SDK s'exécute dans le processus du client, et le serveur ne peut pas l'imposer. Il n'embarque que les règles par défaut : pas de détection des emails ni des numéros de téléphone, pas de clés propres au tenant. La liste de blocage d'un tenant ne s'applique donc que sur le serveur.
+- Le SDK ne masque pas un secret contenu dans `agent_name`. Le serveur refuse alors l'élément d'exécution, puis chaque élément suivant de cette trace avec `unknown_execution` : la trace est perdue.
+- Les objets simples sans forme dict passent par `repr`, donc le masquage par clé ne voit jamais leurs champs. Seuls les détecteurs s'exécutent sur le texte du repr.
+- Le détecteur de cartes du SDK utilise un motif glouton au lieu du motif possessif du serveur, qui demande Python 3.11. Le test de parité le liste comme une différence volontaire.
 - L'inscription révèle si un email a déjà un compte (409). Les limites de débit atténuent ce point ; le correctif (vérification de l'email) nécessite une infrastructure d'envoi d'emails.
 - Les données supprimées peuvent persister dans le WAL et les sauvegardes jusqu'à leur expiration.
 - Le contenu évalué peut influencer les scores des évaluations faites par un modèle.

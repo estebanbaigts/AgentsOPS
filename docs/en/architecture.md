@@ -1,6 +1,6 @@
 # AgentOps: Product specification and system architecture
 
-Status: Phase 1, revised after the architecture review (see [reviews/phase-1-architecture-review.md](reviews/phase-1-architecture-review.md)) and approved. Phase 2 implements the backend foundation: identity, tenancy, agents and the sdk side of executions; the rest arrives in later phases, as [DEVLOG.md](DEVLOG.md) records.
+Status: Phase 1, revised after the architecture review (see [reviews/phase-1-architecture-review.md](reviews/phase-1-architecture-review.md)) and approved. Phase 2 implements the backend foundation: identity, tenancy, agents and the sdk side of executions; the rest arrives in later phases, as [DEVLOG.md](DEVLOG.md) records. Phase 4 builds the Python SDK as its own package in `sdk/`: the core (step 1) is done, and the transport comes in step 2 (see [sdk-design.md](sdk-design.md)).
 
 ## 1. Product specification
 

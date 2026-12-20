@@ -64,6 +64,13 @@ Redaction runs in `security/redaction` before truncation, encryption, persistenc
 
 The redactor returns counts per class, stored as `agentops.redactions` in the span attributes, so users can see that something was removed without seeing what it was. Redaction covers LLM inputs and outputs, tool arguments and results, execution input, output and metadata, exception messages and stack traces, span attributes, alert notification payloads, and log records.
 
+### SDK client side
+The Python SDK in `sdk/` runs in the customer's process, so the server treats everything it sends as untrusted and redacts it again. Its own controls keep secrets from leaving the process and keep its items within what the server accepts (details in [sdk-design.md](sdk-design.md)):
+- Redaction. With `redact=True`, the default, every input, output, metadata and attribute value, error message, stack trace, and trace, span and event name goes through a vendored copy of the server's default rules before it is queued: the key denylist and the credential detectors, with JSON held in strings redacted recursively. Redaction runs before the 256 KiB cap, and a long `repr` is redacted before it is cut to 1000 chars, so a secret cut in half cannot slip past the detectors. NamedTuples, dataclasses, `SimpleNamespace` and pydantic models are turned into dicts first, so key redaction sees their fields. A dict key that holds a secret becomes the redaction marker, since the server refuses a secret in a key. `backend/tests/sdk_contract/test_redaction_parity.py` compares the vendored rules and constants with the server's and runs the server's redaction cases through both.
+- API key. It comes from the `api_key` argument or `AGENTOPS_API_KEY` and must match `aok_<prefix>_<secret>`. A missing or malformed key disables the client with one WARNING that never shows the value. The key is stored only on an enabled client and never appears in `repr`, `str` or logs.
+- Endpoint guard. The client is disabled with one ERROR when the endpoint holds a space or a control character (checked before `urlsplit`, which drops tab, CR and LF silently), does not parse, is not `http` or `https` with a host, holds credentials, or has a query or fragment. Plain `http://` is refused unless the host is exactly `localhost`, `127.0.0.1` or `::1`, or `allow_insecure=True` is set, which logs one WARNING. `client.endpoint` is set only once the endpoint is accepted, so credentials in a refused endpoint never reach `repr` or the attribute.
+- Never raising. SDK failures log one WARNING per kind, never the payload, and skip the operation. Serialisation has a node budget (200000), a depth limit (32) and a per node fallback to `repr`, so hostile or huge values cannot hang or crash the host. User exceptions are re-raised unchanged.
+
 ### Execution traces
 Every value an execution, span or completion carries goes through these steps, in this order:
 1. Schema validation: types, ranges and printable names.
@@ -119,7 +126,7 @@ A run spends the server's provider keys on a tenant's behalf, and moves tenant i
 - Volume and backup encryption are the deployer's responsibility, as the deployment guide documents.
 
 ### Encryption in transit
-Caddy terminates TLS, with automatic certificates in production and its internal CA locally. The SDK refuses plain HTTP except to loopback hosts. Postgres and Redis traffic stays on the internal Docker network, and `sslmode=verify-full` is supported for managed databases.
+Caddy terminates TLS, with automatic certificates in production and its internal CA locally. The SDK refuses plain HTTP except to loopback hosts, unless `allow_insecure=True` is set (see [SDK client side](#sdk-client-side)). Postgres and Redis traffic stays on the internal Docker network, and `sslmode=verify-full` is supported for managed databases.
 
 ### LLM providers
 The provider layer (`modules/llm`, see [architecture.md](architecture.md#llm-providers)) holds the server's provider keys and sends tenant prompts outside the network. Its controls:
@@ -207,6 +214,8 @@ Each phase has one review document in `docs/reviews/`. It covers the gates reach
 5. External LLM integrations (Phase 3), reviewed in three parts as the steps that call providers landed, and passed with step 5b: see [reviews/phase-3-security-review.md](reviews/phase-3-security-review.md)
 6. Production deployment (Phase 7), including an OWASP ZAP baseline scan against the running stack
 
+Phase 4 (SDK) adds no numbered gate, but it gets the same review, step by step, in [reviews/phase-4-security-review.md](reviews/phase-4-security-review.md). Step 1 (SDK core) passes, and the review closes with step 3.
+
 A critical finding blocks the phase.
 
 ## Known limitations and residual risks
@@ -215,7 +224,10 @@ A critical finding blocks the phase.
 - The master key lives in the process environment, so a compromised API or worker host can decrypt data. KMS integration is future work.
 - Members with the `viewer` role see decrypted payloads, because there are no field-level permissions yet.
 - When Redis is unavailable, rate limiting fails closed on the auth buckets (503 `rate_limiter_unavailable`) and open on the pre-auth and per-principal buckets, to avoid dropping telemetry. The per tenant analytics limit fails open too, and the per process cap of 8 then bounds the load.
-- SDK-side redaction runs in the customer's process, and the server cannot enforce it.
+- SDK-side redaction runs in the customer's process, and the server cannot enforce it. It vendors the default rules only: no email or phone detection and no tenant keys, so a tenant's own denylist applies on the server alone.
+- The SDK does not redact a secret inside `agent_name`. The server refuses such an execution item, and then every later item of that trace as `unknown_execution`, so the trace is lost.
+- Plain objects with no dict form go through `repr`, so key redaction never sees their fields. Only the detectors run on the repr text.
+- The SDK's card detector uses a greedy pattern instead of the server's possessive one, which needs Python 3.11. The parity test lists it as an intentional difference.
 - Registration reveals whether an email already has an account (409). Rate limits mitigate this; the fix (email verification) needs email infrastructure.
 - Deleted data can persist in WAL and backups until they expire.
 - The content being evaluated can influence model-based evaluation scores.
