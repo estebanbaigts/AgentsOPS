@@ -15,7 +15,7 @@ import pytest
 
 from agentops import AgentOps, Span, Trace
 from agentops.context import current_span
-from tests.conftest import KEY, by_name, drain, spans
+from tests.conftest import by_name, drain, make, spans
 
 ISO_MS = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$")
 
@@ -484,7 +484,7 @@ def test_internal_failure_in_span_creation_returns_a_dummy(
 
 def test_redaction_can_be_turned_off() -> None:
     secret = "sk-" + "FAKEfakeFAKEfake0123456789"
-    client = AgentOps(api_key=KEY, redact=False)
+    client = make(redact=False)
     with client.trace(agent_name="a", input={"password": "x", "v": secret}):
         pass
     assert drain(client)[0]["input"] == {"password": "x", "v": secret}

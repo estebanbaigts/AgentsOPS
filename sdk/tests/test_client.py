@@ -1,13 +1,15 @@
 """Construction, validation, the insecure endpoint guard, no-op mode and the sink."""
 
 import logging
+import threading
 from typing import Any
 
+import httpx
 import pytest
 
 import agentops
 from agentops import AgentOps, Span, Trace
-from tests.conftest import KEY, drain
+from tests.conftest import KEY, drain, make, senders
 
 
 def test_public_exports() -> None:
@@ -18,11 +20,7 @@ def test_public_exports() -> None:
 def test_defaults_match_the_design(client: AgentOps) -> None:
     assert client.enabled
     assert client.endpoint == "http://localhost:8000"
-    assert (client.batch_size, client.max_batch_bytes, client.max_queue_size) == (
-        100,
-        900_000,
-        10_000,
-    )
+    assert client.max_queue_size == 10_000
     assert (client.flush_interval, client.request_timeout, client.max_retries) == (2.0, 5.0, 5)
     assert client.verify is True
     assert client.redact is True
@@ -97,6 +95,8 @@ def test_endpoint_trailing_slash_is_removed() -> None:
         "http://localhost:99999",
         "https://agentops.example.com/?x=1",
         "https://agentops.example.com/#frag",
+        "https://agentops.example.com#",
+        "https://agentops.example.com?",
         42,
     ],
 )
@@ -123,18 +123,13 @@ def test_allow_insecure_does_not_allow_userinfo() -> None:
 @pytest.mark.parametrize(
     ("option", "value"),
     [
-        ("batch_size", 0),
-        ("batch_size", 501),
-        ("batch_size", True),
-        ("batch_size", 1.5),
-        ("max_batch_bytes", 1_000_001),
-        ("max_batch_bytes", 10),
         ("flush_interval", 0),
         ("flush_interval", -1.0),
         ("flush_interval", float("inf")),
         ("flush_interval", float("nan")),
         ("flush_interval", "2"),
         ("max_queue_size", 0),
+        ("max_queue_size", True),
         ("request_timeout", 0),
         ("request_timeout", False),
         ("max_retries", -1),
@@ -150,14 +145,19 @@ def test_invalid_numbers_raise_at_construction(option: str, value: Any) -> None:
 def test_bounds_are_inclusive() -> None:
     client = AgentOps(
         api_key=KEY,
-        batch_size=500,
-        max_batch_bytes=1_000_000,
         max_queue_size=1,
         max_retries=10,
         verify="/path/to/ca.pem",
     )
     assert client.enabled
-    assert AgentOps(api_key=KEY, batch_size=1, max_retries=0, flush_interval=0.01).enabled
+    assert AgentOps(api_key=KEY, max_retries=0, flush_interval=0.01).enabled
+
+
+@pytest.mark.parametrize("option", ["batch_size", "max_batch_bytes"])
+def test_removed_batch_options_are_unknown_keywords(option: str) -> None:
+    options: dict[str, Any] = {option: 100}
+    with pytest.raises(TypeError, match=option):
+        AgentOps(api_key=KEY, **options)
 
 
 def test_disabled_client_is_a_working_no_op(caplog: pytest.LogCaptureFixture) -> None:
@@ -178,38 +178,50 @@ def test_disabled_client_is_a_working_no_op(caplog: pytest.LogCaptureFixture) ->
         t.cancel()
     assert drain(client) == []
     assert caplog.records == []
-    client.flush(timeout=1)
+    assert client.flush(timeout=1)
     client.shutdown()
+    assert senders() == 0
     assert client.stats() == {"sent": 0, "dropped": 0, "rejected": 0, "retried": 0}
 
 
 def test_disabled_client_still_validates_numbers() -> None:
-    with pytest.raises(ValueError, match="batch_size"):
-        AgentOps(enabled=False, batch_size=0)
+    with pytest.raises(ValueError, match="max_retries"):
+        AgentOps(enabled=False, max_retries=-1)
 
 
 def test_queue_overflow_drops_new_items_and_counts(caplog: pytest.LogCaptureFixture) -> None:
     caplog.set_level(logging.WARNING, logger="agentops")
-    client = AgentOps(api_key=KEY, max_queue_size=3)
+    entered, release = threading.Event(), threading.Event()
+
+    def stalled(request: httpx.Request) -> httpx.Response:
+        entered.set()
+        release.wait(10)
+        return httpx.Response(200, json={"accepted": 1, "rejected": []})
+
+    client = AgentOps(api_key=KEY, max_queue_size=3, _transport=httpx.MockTransport(stalled))
     with client.trace(agent_name="a") as trace:
+        assert client.flush(timeout=0) is False
+        assert entered.wait(10)
         for i in range(4):
             trace.log_event("custom", f"e{i}")
-    assert client.stats() == {"sent": 0, "dropped": 3, "rejected": 0, "retried": 0}
-    items = drain(client)
-    assert [i["type"] for i in items] == ["execution", "span", "span"]
+    assert client.stats()["dropped"] == 2
+    release.set()
+    assert client.flush(timeout=10)
+    assert client.stats() == {"sent": 4, "dropped": 2, "rejected": 0, "retried": 0}
     assert [r.getMessage() for r in caplog.records] == [
         "agentops: the queue is full; new items are dropped"
     ]
 
 
-def test_flush_and_shutdown_are_safe_no_ops(client: AgentOps) -> None:
+def test_flush_and_shutdown_without_items_start_no_thread() -> None:
+    client = make()
+    assert client.flush()
+    client.shutdown()
+    client.shutdown()
+    assert senders() == 0
     with client.trace(agent_name="a"):
         pass
-    client.flush()
-    client.flush(timeout=0.1)
-    client.shutdown()
-    client.shutdown()
-    assert len(drain(client)) == 2
+    assert client.stats()["dropped"] == 2
 
 
 @pytest.mark.parametrize(
