@@ -66,3 +66,62 @@ Tests à la fin de l'étape : 158 tests SDK réussis sur Python 3.15.2 et sur 3.
 - Le script de mutation complet n'a pas été relancé après les correctifs du contrôle final.
 
 La liste complète se trouve dans [security-model.md § Limites connues et risques résiduels](../security-model.md#limites-connues-et-risques-résiduels).
+
+## Étape 2 : transport du SDK
+
+Date : 2026-12-21
+
+### Périmètre
+
+Étape 2 de la Phase 4 : `sdk/src/agentops/transport.py` (nouveau), `client.py`, la suppression de `queue.py` (son point de collecte est passé dans le transport), les tests dans `sdk/tests` (`test_transport.py` est nouveau, `conftest.py`, `test_client.py` et `test_trace.py` ont changé), `sdk/README.md`, et le test de contrat côté backend `backend/tests/sdk_contract/test_ingest_contract.py`. L'utilisateur a retiré les options `batch_size` et `max_batch_bytes` le 2026-12-21, donc les limites des lots sont des constantes fixes. Aucune dépendance n'a été ajoutée. Pas encore commité.
+
+Les tests d'intégration contre le backend sous docker arrivent à l'étape 3.
+
+### Méthode
+
+Trois relecteurs ont travaillé chacun sous un seul angle : le protocole d'ingestion, le cycle de vie du thread et la sécurité. Ils ont signalé 13 constats, qui se ramènent à 12 problèmes distincts, puisque les angles cycle de vie et sécurité ont tous deux vu qu'un serveur qui envoie les octets au compte-gouttes pouvait retenir le thread d'envoi. Six sont majeurs et aucun n'est critique. Le correcteur a reproduit les 13, écrit un test de non-régression pour chacun et l'a vu échouer sur l'ancien code avant le correctif.
+
+Le contrôle final a lancé ruff, ruff format check, mypy strict, la vérification du lockfile uv et la suite sous couverture dans `sdk/` (241 tests à ce moment-là), sur Python 3.10 et dans un passage isolé sous 3.13, puis les mêmes vérifications et toute la suite backend (1646 tests). Il a appliqué 68 mutants à une copie jetable du SDK : 59 ont été détectés, parmi lesquels chaque correctif et chaque règle centrale (la coupe en octets, la répétition de l'élément d'exécution et sa position, les bornes du cache, les règles de nouvelle tentative et les formes de `Retry-After`, le découpage sur 413, l'arrêt sur 401 et 403, `follow_redirects`, le hook de fork, le finaliseur, le timer du délai total, l'absence de proxy pour http). Deux survivants étaient équivalents, un (les statistiques sans le verrou) ne peut pas être testé de façon déterministe, et six étaient de vrais trous dans les tests. De bout en bout, il a lancé le SDK contre uvicorn et une base de test : trois traces, dont une avec 150 événements pour franchir la coupe à 100 éléments, ont donné `flush(timeout=15)` = `True`, `{"sent": 161, "dropped": 0, "rejected": 0, "retried": 0}` et trois POST d'ingestion répondus en 200. Un second processus qui n'appelait jamais `flush` a vu sa trace envoyée par le hook `atexit`. La relecture avec une clé de lecture a montré les statuts attendus, `ValueError` comme type d'erreur, les tokens et 150 spans, et aucune chaîne `aok_` n'est apparue dans le log du serveur. Le contrôle a validé l'étape avec 5 constats mineurs.
+
+Les correctifs du contrôle final en ont fermé quatre, chaque test de non-régression vu en échec d'abord ou sous son mutant, et ont laissé le cinquième à l'utilisateur.
+
+### Constats
+
+| Gravité | Problème | Résultat |
+| - | - | - |
+| Majeur | L'élément d'exécution répété n'était pas compté dans la limite de 900_000 octets quand il ouvrait un nouveau lot : un gros span partait avec lui, recevait un 413 et était perdu. | Corrigé. Quand un lot vide ne peut pas contenir l'élément avec sa répétition, l'élément part sans la répétition, puisqu'un lot précédent a porté l'élément d'exécution. |
+| Majeur | Sur macOS, un enfant forké qui envoyait quoi que ce soit pouvait planter avec SIGSEGV : son nouveau thread construisait un `httpx.Client` qui cherchait les proxys système, ce qui n'est pas compatible avec fork. | Corrigé. Le proxy est résolu une fois, à la construction du client, et le thread utilise son propre `httpx.HTTPTransport`, donc httpx ne cherche jamais les proxys dans le thread ni dans un enfant. Le test de fork n'a plus besoin du contournement `no_proxy`. |
+| Majeur | Quand le thread ne démarrait pas (`RuntimeError`, par exemple à la limite de pids d'un conteneur), le client gardait pour de bon le thread non démarré et perdait des éléments sans les compter. | Corrigé. Le thread n'est conservé qu'une fois démarré. Sinon l'élément est abandonné et compté avec un WARNING, et l'élément suivant réessaie. |
+| Majeur | Un client abandonné sans `shutdown()` n'était jamais collecté par le ramasse-miettes, puisque le thread le gardait : il perdait un thread et un pool de connexions. | Corrigé. Le transport a son propre ensemble d'avertissements uniques et ne garde jamais le client, et un `weakref.finalize` met un marqueur d'arrêt en file : le thread envoie ce qui est en file, puis s'arrête. |
+| Majeur | `request_timeout` ne borne que chaque lecture sur le socket, donc un serveur ou un proxy qui envoyait les octets au compte-gouttes retenait pendant des heures l'unique thread d'envoi, et chaque lot derrière lui. Les angles cycle de vie et sécurité l'ont tous deux signalé. | Corrigé. Chaque requête a un délai total de trois fois `request_timeout`. Un timer ferme le client HTTP, la requête compte comme un `ReadTimeout` et repart sur un nouveau client. |
+| Majeur | Avec `trust_env` à sa valeur par défaut, `HTTP_PROXY`, `HTTPS_PROXY` ou `ALL_PROXY` faisaient passer une requête http en clair, clé comprise, par un proxy, endpoints loopback compris. | Corrigé. Les proxys ne s'appliquent qu'aux endpoints `https://`. |
+| Mineur | `_shutdown_all` arrêtait les clients l'un après l'autre sur un seul budget de 2 s, donc un endpoint injoignable le consommait entièrement et les clients suivants perdaient leurs éléments. | Corrigé. Il met un marqueur de flush dans chaque client, les attend tous face à une seule échéance, puis arrête chacun avec le temps restant. |
+| Mineur | Le hook de fork ramenait à la vie des clients que le parent avait arrêtés, ou stoppés après un 401 ou un 403, donc une clé refusée était renvoyée depuis chaque enfant. | Corrigé. Un client arrêté reste arrêté dans l'enfant. |
+| Mineur | `shutdown(timeout)` donnait tout le délai à `flush`, donc après un timeout du flush, le join recevait 0 s et `shutdown` rendait la main avant que le dernier lot soit compté. | Corrigé. Le join reçoit toujours au moins 0.1 s après l'arrêt. |
+| Mineur | Le cache d'exécution n'était borné qu'en nombre et gardait les dicts des éléments, donc des éléments d'exécution de 256 KiB chacun pouvaient remplir des gigaoctets. | Corrigé. Il ne garde que les octets encodés et il est aussi borné à 64 MiB (`MAX_TRACE_BYTES`). |
+| Mineur | Un endpoint terminé par un `?` ou un `#` seul passait le garde-fou, et le chemin `/api/v1/ingest` devenait alors sa query ou son fragment. | Corrigé. Le garde-fou refuse tout endpoint qui contient `?` ou `#`. |
+| Mineur | Un index rejeté valant le JSON `true` passait la vérification d'entier comme index 1, donc un 200 hostile pouvait faire compter un vrai élément comme rejeté. | Corrigé. La vérification est `type(index) is not int`, et une telle réponse est illisible. |
+| Mineur (contrôle final) | Dans un enfant forké, le finaliseur du transport parent restait attaché au client. Collecter le client dans l'enfant mettait un marqueur d'arrêt sur la file du parent, dont le verrou pouvait rester pris pour toujours, et l'enfant se bloquait. | Corrigé. Le client garde le handle du finaliseur et le détache avant que l'enfant construise son nouveau transport. Un test avec un vrai `os.fork()` se bloquait avant le correctif. |
+| Mineur (contrôle final) | Une exception inattendue pendant l'envoi d'un lot faisait perdre ce lot sans le compter, donc `stats()` sous-comptait. | Corrigé. La garde se trouve dans `_deliver`, donc chaque moitié d'un découpage sur 413 est comptée séparément ; le lot compte dans `dropped` avec un WARNING par type d'exception. |
+| Mineur (contrôle final) | Le plafond de lecture de 64 KiB s'appliquait aux octets décodés après chaque morceau, donc une réponse gzip d'environ 300 KB faisait allouer environ 82 MB au thread d'envoi. L'en-tête `Accept-Encoding: identity` n'avait aucun test. | Corrigé. Un 200 ou un 422 avec un `Content-Encoding` autre qu'identity n'est jamais lu, et son lot est abandonné. L'en-tête est maintenant vérifié par un test. |
+| Mineur (contrôle final) | Six mutants d'un comportement requis ont survécu : la coupe à exactement 100 éléments, la vérification des 100 éléments avec une répétition, le plafond de lecture, l'en-tête identity, l'enregistrement `atexit` et le timeout du shutdown. | Corrigé. Un test pour chacun, parmi lesquels un sous-processus qui sort sans `flush` et un cas à 101 éléments qui sort en lots de 1, 99 et 2. Chaque nouveau test détecte son mutant. |
+| Mineur (contrôle final) | Un fichier non suivi dans `sdk/` contient des clés d'API de test et un jeton d'accès, et aucune règle d'exclusion ne le couvre, donc un `git add` trop large le commiterait. | Laissé à l'utilisateur. Il reste hors du commit, les fichiers sont ajoutés par leur nom, et l'utilisateur décide s'il le supprime et révoque les clés. |
+
+### Verdict
+
+L'étape 2 (transport du SDK) est validée : aucun constat critique, et aucun constat majeur encore ouvert. La revue de la Phase 4 reste ouverte jusqu'à l'étape 3.
+
+Tests à la fin de l'étape : 248 tests SDK réussis (le venv du SDK tourne sous Python 3.10.22, et un passage isolé sous 3.10 réussit aussi), 99 % de couverture de `src/agentops` (transport 98 %) ; 1646 tests backend réussis, dont 102 dans `tests/sdk_contract` ; ruff, ruff format check et mypy strict sans erreur sur les deux packages.
+
+### Risques résiduels
+
+- Les lots partent dans l'ordre de la file, donc un lot en cours de nouvelle tentative retient ceux qui le suivent, plusieurs minutes avec les valeurs par défaut pendant une panne.
+- Les variables de proxy sont lues une seule fois, à la construction du client, et `NO_PROXY` suit les règles d'urllib au lieu de celles de httpx.
+- Le timer du délai total ferme le socket depuis un autre thread, ce qui laisse une course très étroite de CPython sur la réutilisation du descripteur de fichier.
+- Une réponse avec un `Content-Encoding` autre qu'identity fait abandonner son lot.
+- Au delà de 10_000 traces ouvertes ou de 64 MiB d'éléments d'exécution, les traces les plus anciennes perdent l'élément d'exécution répété.
+- Une exception levée pendant l'ajout d'un élément encodé à un lot le ferait perdre sans le compter ; aucun chemin du code actuel ne lève d'exception à cet endroit.
+- `test_vendored_detectors_stay_linear_on_one_mib[sk-]` a échoué une fois sur Python 3.15 pendant l'étape, puis a réussi deux fois seul. C'est le test de temps de l'étape 1, auquel le transport ne touche pas.
+- Les scripts jetables des relecteurs n'ont pas été relancés après les correctifs ; les tests de non-régression couvrent les mêmes cas.
+
+Le risque « rien n'est encore envoyé » de l'étape 1 est fermé. La liste complète se trouve dans [security-model.md § Limites connues et risques résiduels](../security-model.md#limites-connues-et-risques-résiduels).

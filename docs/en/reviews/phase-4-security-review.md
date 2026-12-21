@@ -66,3 +66,62 @@ Tests at the end of the step: 158 SDK tests passing on Python 3.15.2 and on 3.10
 - The full mutation script was not rerun after the gate fixes.
 
 The full list is in [security-model.md § Known limitations and residual risks](../security-model.md#known-limitations-and-residual-risks).
+
+## Step 2: SDK transport
+
+Date: 2026-12-21
+
+### Scope
+
+Phase 4 step 2: `sdk/src/agentops/transport.py` (new), `client.py`, the removal of `queue.py` (its sink moved into the transport), the tests in `sdk/tests` (`test_transport.py` is new, `conftest.py`, `test_client.py` and `test_trace.py` changed), `sdk/README.md`, and the backend contract test `backend/tests/sdk_contract/test_ingest_contract.py`. The user removed the `batch_size` and `max_batch_bytes` options on 2026-12-21, so the batch limits are fixed constants. No dependency was added. Not committed yet.
+
+Integration tests against the dockerised backend come in step 3.
+
+### Method
+
+Three reviewers worked with one lens each: the ingest protocol, the thread lifecycle and security. They reported 13 findings, which come down to 12 distinct problems, since the lifecycle and security lenses both found that a server dripping bytes could hold the sender. Six are major and none is critical. The fixer reproduced all 13, wrote a regression test for each and saw it fail on the old code before the fix.
+
+The final gate ran ruff, the ruff format check, strict mypy, the uv lockfile check and the suite under coverage in `sdk/` (241 tests at the time), on Python 3.10 and in an isolated 3.13 run, then the same checks and the full backend suite (1646 tests). It applied 68 mutants to a scratch copy of the SDK: 59 were killed, among them every fix and every core rule (the byte cut, the execution item repeat and its position, the cache bounds, the retry rules and `Retry-After` forms, the 413 split, the 401 and 403 halt, `follow_redirects`, the fork hook, the finalizer, the deadline timer, no proxy for http). Two survivors were equivalent, one (stats without the lock) cannot be tested deterministically, and six were real test gaps. End to end, it ran the SDK against uvicorn and a test database: three traces, one of them with 150 events so it crossed the 100 item cut, gave `flush(timeout=15)` = `True`, `{"sent": 161, "dropped": 0, "rejected": 0, "retried": 0}` and three ingest POSTs answered 200. A second process that never called `flush` had its trace sent by the `atexit` hook. Reading back with a read key showed the expected statuses, `ValueError` as error type, the tokens and 150 spans, and no `aok_` string appeared in the server log. The gate passed the step with 5 minor findings.
+
+The gate fixes closed four of them, each regression test seen failing first or under its mutant, and left the fifth to the user.
+
+### Findings
+
+| Severity | Problem | Outcome |
+| - | - | - |
+| Major | The repeated execution item was not counted against the 900_000 byte limit when it opened a new batch, so a big span went out with it, got 413 and was lost. | Fixed. When an empty batch cannot hold the item with its repeat, the item leaves without the repeat, since an earlier batch carried the execution item. |
+| Major | On macOS, a forked child that sent anything could crash with SIGSEGV: its new thread built an `httpx.Client` that looked up system proxies, which is not fork safe. | Fixed. The proxy is resolved once, when the client is built, and the thread uses its own `httpx.HTTPTransport`, so httpx never looks up proxies in the thread or in a child. The fork test no longer needs the `no_proxy` workaround. |
+| Major | When the thread failed to start (`RuntimeError`, for example at a container's pids limit), the client kept the unstarted thread for good and lost items without counting them. | Fixed. The thread is stored only once it has started. Otherwise the item is dropped and counted with one WARNING, and the next item tries again. |
+| Major | A client dropped without `shutdown()` was never garbage collected, because the thread held it, so it leaked a thread and a connection pool. | Fixed. The transport has its own warn once set and never holds the client, and a `weakref.finalize` queues a stop marker: the thread sends what is queued, then stops. |
+| Major | `request_timeout` bounds each socket read only, so a server or proxy that dripped bytes held the single sender thread for hours, and every batch behind it. The lifecycle and security lenses both reported it. | Fixed. Each request has a total deadline of three times `request_timeout`. A timer closes the HTTP client, the request counts as a `ReadTimeout`, and it is retried on a new client. |
+| Major | With `trust_env` at its default, `HTTP_PROXY`, `HTTPS_PROXY` or `ALL_PROXY` sent a plain http request, key included, through a proxy in clear, loopback endpoints included. | Fixed. Proxies apply to `https://` endpoints only. |
+| Minor | `_shutdown_all` shut clients down one after another from one 2 s budget, so one unreachable endpoint used it all and the next clients lost their items. | Fixed. It queues a flush marker in every client, waits on all of them against one deadline, then shuts each down with the time left. |
+| Minor | The fork hook brought back to life clients that the parent had shut down or stopped after a 401 or 403, so a refused key was sent again from every child. | Fixed. A stopped client stays stopped in the child. |
+| Minor | `shutdown(timeout)` gave the whole timeout to `flush`, so after a flush timeout the join got 0 s and `shutdown` returned before the last batch was counted. | Fixed. The join always gets at least 0.1 s after the halt. |
+| Minor | The execution cache was bounded by count only and kept the item dicts, so execution items of up to 256 KiB each could fill gigabytes. | Fixed. It keeps only the encoded bytes and is also bounded at 64 MiB (`MAX_TRACE_BYTES`). |
+| Minor | An endpoint ending in a bare `?` or `#` passed the guard, and the `/api/v1/ingest` path then became its query or fragment. | Fixed. The guard refuses any endpoint that contains `?` or `#`. |
+| Minor | A rejected index of JSON `true` passed the integer check as index 1, so a hostile 200 could count a real item as rejected. | Fixed. The check is `type(index) is not int`, and such a reply is unreadable. |
+| Minor (final gate) | In a forked child, the parent transport's finalizer stayed attached to the client. Collecting the client there put a stop marker on the parent's queue, whose lock could be held forever, and the child hung. | Fixed. The client keeps the finalizer handle and detaches it before the child builds its new transport. A real `os.fork()` test hung before the fix. |
+| Minor (final gate) | An unexpected exception while a batch was sent lost that batch without counting it, so `stats()` undercounted. | Fixed. The guard sits in `_deliver`, so each half of a 413 split is counted on its own; the batch counts in `dropped` with one WARNING per exception type. |
+| Minor (final gate) | The 64 KiB read cap applied to decoded bytes after each chunk, so a gzip reply of about 300 KB made the sender allocate about 82 MB. The `Accept-Encoding: identity` header had no test. | Fixed. A 200 or 422 with a `Content-Encoding` other than identity is never read and its batch is dropped. The header is now asserted. |
+| Minor (final gate) | Six mutants of required behaviour survived: the cut at exactly 100 items, the 100 item check with a repeat, the read cap, the identity header, the `atexit` registration and the shutdown timeout. | Fixed. A test for each, among them a subprocess that exits without `flush` and a 101 item case that comes out as batches of 1, 99 and 2. Each new test kills its mutant. |
+| Minor (final gate) | An untracked file in `sdk/` holds test API keys and an access token, and no ignore rule covers it, so a broad `git add` would commit it. | Left to the user. It stays out of the commit, files are staged by name, and the user decides whether to delete it and revoke the keys. |
+
+### Verdict
+
+Step 2 (SDK transport) passes: no critical finding, and no major finding is still open. The Phase 4 review stays open until step 3.
+
+Tests at the end of the step: 248 SDK tests passing (the SDK venv runs Python 3.10.22, and an isolated 3.10 run passes too), 99% coverage of `src/agentops` (transport 98%); 1646 backend tests passing, 102 of them in `tests/sdk_contract`; ruff, ruff format check and strict mypy clean on both packages.
+
+### Residual risks
+
+- Batches leave in queue order, so a batch under retry holds back the ones behind it, for several minutes with the defaults during an outage.
+- Proxy variables are read once, when the client is built, and `NO_PROXY` follows urllib's rules instead of httpx's.
+- The deadline timer closes the socket from another thread, which leaves a very narrow CPython race on file descriptor reuse.
+- A reply with a `Content-Encoding` other than identity drops its batch.
+- Past 10_000 open traces or 64 MiB of execution items, the oldest traces lose the repeated execution item.
+- An exception raised while an encoded item is added to a batch would lose it uncounted; no current code path raises there.
+- `test_vendored_detectors_stay_linear_on_one_mib[sk-]` failed once on Python 3.15 during the step, then passed twice alone. It is the step 1 timing test, which the transport does not touch.
+- The reviewers' scratch scripts were not rerun after the fixes; the regression tests cover the same cases.
+
+The step 1 risk "nothing is sent yet" is closed. The full list is in [security-model.md § Known limitations and residual risks](../security-model.md#known-limitations-and-residual-risks).

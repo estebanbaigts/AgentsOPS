@@ -1,6 +1,6 @@
 # AgentOps: Product specification and system architecture
 
-Status: Phase 1, revised after the architecture review (see [reviews/phase-1-architecture-review.md](reviews/phase-1-architecture-review.md)) and approved. Phase 2 implements the backend foundation: identity, tenancy, agents and the sdk side of executions; the rest arrives in later phases, as [DEVLOG.md](DEVLOG.md) records. Phase 4 builds the Python SDK as its own package in `sdk/`: the core (step 1) is done, and the transport comes in step 2 (see [sdk-design.md](sdk-design.md)).
+Status: Phase 1, revised after the architecture review (see [reviews/phase-1-architecture-review.md](reviews/phase-1-architecture-review.md)) and approved. Phase 2 implements the backend foundation: identity, tenancy, agents and the sdk side of executions; the rest arrives in later phases, as [DEVLOG.md](DEVLOG.md) records. Phase 4 builds the Python SDK as its own package in `sdk/`: the core (step 1) and the transport (step 2) are done, and step 3 runs the integration tests against the real backend (see [sdk-design.md](sdk-design.md)).
 
 ## 1. Product specification
 
@@ -245,6 +245,7 @@ Terminal states are final. Every transition to a terminal state is a conditional
 The full contract is in [api-contract.md](api-contract.md#ingestion). In short:
 - `/ingest` processes items in order, each in its own savepoint, and returns per-item results. Request-level errors are reserved for auth, size, envelope schema, rate limit and lock wait problems.
 - The SDK repeats the idempotent execution-create item in every batch that carries that execution's spans or completion, so a lost earlier batch never orphans later spans.
+- The SDK sends from one background thread per client, in queue order, with at most 100 items and 900_000 bytes per request. It puts the API key in the `Authorization` header only, follows no redirects and verifies TLS certificates. It retries network errors, 429 and 5xx with backoff, splits a batch on 413, and stops sending after a 401 or 403 (see [sdk-design.md § Transport](sdk-design.md#transport)).
 - Span upserts merge start and end halves with fixed per-column rules: start fields are never overwritten and end fields are only filled. Retries, replays and end-before-start are therefore all safe.
 - Every span or completion write locks the execution row (`SELECT ... FOR NO KEY UPDATE`), so writers to one execution run one after another, and each recomputes the totals over committed spans.
 - Execution totals (tokens, cost) are recomputed from the execution's `llm_call` spans in the same transaction as every span batch and completion. They are never incremented.
@@ -473,6 +474,6 @@ A rule has a metric (`failure_rate`, `avg_latency_ms`, `p95_latency_ms`, `cost_u
 | RLS misconfiguration | Isolation silently bypassed | Non-owner app role, `FORCE ROW LEVEL SECURITY`, `NULLIF(current_setting(..., true), '')` predicates. Tests: no tenant set returns zero rows; two commits in one service call stay scoped; cross-tenant attempts on every resource. |
 | Async SQLAlchemy inside Celery | Event-loop / pool bugs | Per-task engine and clients, back-to-back task test. |
 | Price data drift | Wrong cost estimates | Versioned prices, prefix matching, "estimated" labels, unknown models flagged. |
-| SDK loses events | Incomplete traces | Bounded queue, per-item results, create item repeated per batch, `flush()`, dropped counters; documented as best-effort. Abandoned executions surface as FAILED. |
+| SDK loses events | Incomplete traces | Bounded queue, per-item results, create item repeated per batch, retries with backoff, `flush()`, `shutdown()` and an `atexit` flush, dropped counters; documented as best-effort. A batch under retry holds back the batches behind it, so a long outage fills the queue and new items are dropped. Abandoned executions surface as FAILED. |
 | One tenant overloads shared resources | Degraded service for all | Rate limits, analytics concurrency limits, statement timeouts, runtime quotas. |
 | Demo data mixed with real data | Misleading metrics | Server-set `origin`, demo only in `is_demo` tenants, default filters, banner. |
