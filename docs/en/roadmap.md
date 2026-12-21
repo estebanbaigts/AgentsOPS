@@ -22,7 +22,7 @@ Gate: the user approves the architecture and the open decisions in the [README](
 Trace tree, analytics endpoints with their definitions and isolation tests, LLM provider abstraction (mock, OpenAI-compatible, Anthropic), pricing table and cost lookup, Celery worker, execution runtime (v1 workflow schema, timeouts, retries, cancellation, quotas), and reapers (stale PENDING, abandoned RUNNING, deadline). Gate 5.
 
 ## Phase 4: SDK
-The `sdk/` package: sync and async context managers, a transport with batching, backoff, per-item handling and 413 splitting, redaction, and `log_event` pairing. Unit tests, plus integration tests against the dockerised backend.
+The `sdk/` package: sync and async context managers, a transport with batching, backoff, per-item handling and 413 splitting, redaction, and `log_event` pairing. Unit tests, plus integration tests against a real backend server (uvicorn on loopback; the run against the docker image comes with the infra phase).
 
 ## Phase 5: Evaluations, alerts and demo (backend)
 Evaluators (deterministic and model-based, kept separate), suites, runs, results, compare and trends. Alert rules with beat evaluation and conditional transitions, and in-app alert history. A deterministic demo simulator, run with the operator CLI command `agentops-server demo seed 42`: it creates or resets an `is_demo` tenant, prints a generated owner password once, and writes through the same ingestion and runtime services with `MockProvider`, seeded IDs and timestamps anchored to UTC midnight.

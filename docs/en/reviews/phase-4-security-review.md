@@ -8,7 +8,7 @@ Date: 2026-12-20
 
 ### Scope
 
-Phase 4 step 1: the `sdk/` package (`pyproject.toml`, `uv.lock` and `src/agentops`: `client.py`, `trace.py`, `context.py`, `ids.py`, `serialize.py`, `redaction.py`, `events.py` and `queue.py`), its tests in `sdk/tests`, and the backend contract tests in `backend/tests/sdk_contract` (`test_ingest_contract.py` and `test_redaction_parity.py`). No dependency was added to the backend. Not committed yet.
+Phase 4 step 1: the `sdk/` package (`pyproject.toml`, `uv.lock` and `src/agentops`: `client.py`, `trace.py`, `context.py`, `ids.py`, `serialize.py`, `redaction.py`, `events.py` and `queue.py`), its tests in `sdk/tests`, and the backend contract tests in `backend/tests/sdk_contract` (`test_ingest_contract.py` and `test_redaction_parity.py`). No dependency was added to the backend. Commits: 8d75320 (code) and 2cb7ce1 (docs).
 
 Nothing is sent yet. The transport, its retries and 413 splitting come in step 2.
 
@@ -73,9 +73,9 @@ Date: 2026-12-21
 
 ### Scope
 
-Phase 4 step 2: `sdk/src/agentops/transport.py` (new), `client.py`, the removal of `queue.py` (its sink moved into the transport), the tests in `sdk/tests` (`test_transport.py` is new, `conftest.py`, `test_client.py` and `test_trace.py` changed), `sdk/README.md`, and the backend contract test `backend/tests/sdk_contract/test_ingest_contract.py`. The user removed the `batch_size` and `max_batch_bytes` options on 2026-12-21, so the batch limits are fixed constants. No dependency was added. Not committed yet.
+Phase 4 step 2: `sdk/src/agentops/transport.py` (new), `client.py`, the removal of `queue.py` (its sink moved into the transport), the tests in `sdk/tests` (`test_transport.py` is new, `conftest.py`, `test_client.py` and `test_trace.py` changed), `sdk/README.md`, and the backend contract test `backend/tests/sdk_contract/test_ingest_contract.py`. The user removed the `batch_size` and `max_batch_bytes` options on 2026-12-21, so the batch limits are fixed constants. No dependency was added. Commits: 1ddfa1e (code) and 6c8a5b3 (docs).
 
-Integration tests against the dockerised backend come in step 3.
+Integration tests against the real backend come in step 3.
 
 ### Method
 
@@ -83,7 +83,7 @@ Three reviewers worked with one lens each: the ingest protocol, the thread lifec
 
 The final gate ran ruff, the ruff format check, strict mypy, the uv lockfile check and the suite under coverage in `sdk/` (241 tests at the time), on Python 3.10 and in an isolated 3.13 run, then the same checks and the full backend suite (1646 tests). It applied 68 mutants to a scratch copy of the SDK: 59 were killed, among them every fix and every core rule (the byte cut, the execution item repeat and its position, the cache bounds, the retry rules and `Retry-After` forms, the 413 split, the 401 and 403 halt, `follow_redirects`, the fork hook, the finalizer, the deadline timer, no proxy for http). Two survivors were equivalent, one (stats without the lock) cannot be tested deterministically, and six were real test gaps. End to end, it ran the SDK against uvicorn and a test database: three traces, one of them with 150 events so it crossed the 100 item cut, gave `flush(timeout=15)` = `True`, `{"sent": 161, "dropped": 0, "rejected": 0, "retried": 0}` and three ingest POSTs answered 200. A second process that never called `flush` had its trace sent by the `atexit` hook. Reading back with a read key showed the expected statuses, `ValueError` as error type, the tokens and 150 spans, and no `aok_` string appeared in the server log. The gate passed the step with 5 minor findings.
 
-The gate fixes closed four of them, each regression test seen failing first or under its mutant, and left the fifth to the user.
+The gate fixes closed four of them, each regression test seen failing first or under its mutant, and left the fifth to the user. The lead deleted the file before the commit (see step 3).
 
 ### Findings
 
@@ -105,7 +105,7 @@ The gate fixes closed four of them, each regression test seen failing first or u
 | Minor (final gate) | An unexpected exception while a batch was sent lost that batch without counting it, so `stats()` undercounted. | Fixed. The guard sits in `_deliver`, so each half of a 413 split is counted on its own; the batch counts in `dropped` with one WARNING per exception type. |
 | Minor (final gate) | The 64 KiB read cap applied to decoded bytes after each chunk, so a gzip reply of about 300 KB made the sender allocate about 82 MB. The `Accept-Encoding: identity` header had no test. | Fixed. A 200 or 422 with a `Content-Encoding` other than identity is never read and its batch is dropped. The header is now asserted. |
 | Minor (final gate) | Six mutants of required behaviour survived: the cut at exactly 100 items, the 100 item check with a repeat, the read cap, the identity header, the `atexit` registration and the shutdown timeout. | Fixed. A test for each, among them a subprocess that exits without `flush` and a 101 item case that comes out as batches of 1, 99 and 2. Each new test kills its mutant. |
-| Minor (final gate) | An untracked file in `sdk/` holds test API keys and an access token, and no ignore rule covers it, so a broad `git add` would commit it. | Left to the user. It stays out of the commit, files are staged by name, and the user decides whether to delete it and revoke the keys. |
+| Minor (final gate) | An untracked file in `sdk/` holds test API keys and an access token, and no ignore rule covers it, so a broad `git add` would commit it. | Deleted by the lead before the commit. Its keys belonged to a throwaway tenant in the local test database. |
 
 ### Verdict
 
@@ -125,3 +125,41 @@ Tests at the end of the step: 248 SDK tests passing (the SDK venv runs Python 3.
 - The reviewers' scratch scripts were not rerun after the fixes; the regression tests cover the same cases.
 
 The step 1 risk "nothing is sent yet" is closed. The full list is in [security-model.md § Known limitations and residual risks](../security-model.md#known-limitations-and-residual-risks).
+
+## Step 3: integration against the real backend
+
+Date: 2026-12-21
+
+### Scope
+
+Phase 4 step 3: `backend/tests/sdk_contract/test_live_server.py` (new). The roadmap planned these tests against the dockerised backend, but the backend has no image yet, so on 2026-12-21 the user chose to run them against a real uvicorn server on 127.0.0.1, with the Postgres and Redis of the dev compose stack. The run against the docker image comes with the infra phase. No SDK or backend code changed. Commit: e436735 (tests), then the commit that adds this section.
+
+### Method
+
+The lead wrote and reviewed the tests without a workflow, because the step adds one test file and no production code. A module fixture starts the backend with uvicorn in a subprocess on a free loopback port, against the test database, with the same peppers and master key as the in process app, so the keys made by the test fixtures work on the live server. It waits for `/api/v1/readyz` and stops the server at the end. There are four tests:
+
+- The three traces of the contract test, plus one trace with 150 events and 8 spans of about 200 KB each, about 1.6 MB in all. `flush` returns `True`, and nothing is rejected, dropped or retried. Reading back shows the statuses, error types, tokens, cost, span tree and all 158 spans of the big trace. The server log holds no 413.
+- A process that exits without `flush`: the `atexit` hook sends its trace, the process ends in under 15 s, and the trace reads back as COMPLETED.
+- A process that crashes with `os._exit` inside a span, right after a `flush`: the trace stays RUNNING until `reap_abandoned` fails it with `abandoned`.
+- A well formed key the server does not know: the SDK gets a 401, stops sending, retries nothing and counts its 4 items as dropped.
+
+Each test also checks that its key never appears in the server log. To check the guard on the byte cut, the lead raised `MAX_BATCH_BYTES` to 5_000_000 in the SDK: the first test failed on a 413 in the server log. Raising `MAX_BATCH_ITEMS` to 10_000 went unnoticed, as expected, since the server accepts up to 500 items and the unit tests cover the 100 item cut. The SDK file was restored and checked unchanged. The four tests passed three times in a row.
+
+### Findings
+
+No finding: against the real server, the SDK behaved as the unit and contract tests say.
+
+One correction to step 2: the gate left `sdk/keys.json`, the keys and access token of a throwaway tenant in the local test database. The lead deleted it before the step 2 commit, so it never reached the repository.
+
+### Verdict
+
+Step 3 passes. Steps 1 and 2 had already passed, so the Phase 4 security review is closed: no critical finding, and no major finding is still open. The end of phase checkpoint is the user's call.
+
+Tests at the end of the step: 248 SDK tests, unchanged; 1650 backend tests passing, 106 of them in `tests/sdk_contract`; ruff, ruff format check and strict mypy clean.
+
+### Residual risks
+
+- The integration tests run against uvicorn, not against a docker image of the backend, which does not exist yet. The infra phase has to run them against the image.
+- They need the dev compose stack and a free loopback port, like the rest of the backend suite needs the stack.
+- The abandoned execution test calls `reap_abandoned` directly with a clock 31 minutes ahead, not through Celery beat.
+- The residual risks of steps 1 and 2 still hold.

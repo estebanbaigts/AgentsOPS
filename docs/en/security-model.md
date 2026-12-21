@@ -216,7 +216,7 @@ Each phase has one review document in `docs/reviews/`. It covers the gates reach
 5. External LLM integrations (Phase 3), reviewed in three parts as the steps that call providers landed, and passed with step 5b: see [reviews/phase-3-security-review.md](reviews/phase-3-security-review.md)
 6. Production deployment (Phase 7), including an OWASP ZAP baseline scan against the running stack
 
-Phase 4 (SDK) adds no numbered gate, but it gets the same review, step by step, in [reviews/phase-4-security-review.md](reviews/phase-4-security-review.md). Step 1 (SDK core) and step 2 (transport) pass, and the review closes with step 3.
+Phase 4 (SDK) adds no numbered gate, but it gets the same review, step by step, in [reviews/phase-4-security-review.md](reviews/phase-4-security-review.md). Steps 1 (SDK core), 2 (transport) and 3 (integration against the real backend) pass, so the Phase 4 review is closed.
 
 A critical finding blocks the phase.
 

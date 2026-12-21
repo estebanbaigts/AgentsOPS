@@ -8,7 +8,7 @@ Date : 2026-12-20
 
 ### Périmètre
 
-Étape 1 de la Phase 4 : le package `sdk/` (`pyproject.toml`, `uv.lock` et `src/agentops` : `client.py`, `trace.py`, `context.py`, `ids.py`, `serialize.py`, `redaction.py`, `events.py` et `queue.py`), ses tests dans `sdk/tests`, et les tests de contrat côté backend dans `backend/tests/sdk_contract` (`test_ingest_contract.py` et `test_redaction_parity.py`). Aucune dépendance n'a été ajoutée au backend. Pas encore commité.
+Étape 1 de la Phase 4 : le package `sdk/` (`pyproject.toml`, `uv.lock` et `src/agentops` : `client.py`, `trace.py`, `context.py`, `ids.py`, `serialize.py`, `redaction.py`, `events.py` et `queue.py`), ses tests dans `sdk/tests`, et les tests de contrat côté backend dans `backend/tests/sdk_contract` (`test_ingest_contract.py` et `test_redaction_parity.py`). Aucune dépendance n'a été ajoutée au backend. Commits : 8d75320 (code) et 2cb7ce1 (docs).
 
 Rien n'est encore envoyé. Le transport, ses nouvelles tentatives et le découpage sur 413 arrivent à l'étape 2.
 
@@ -73,9 +73,9 @@ Date : 2026-12-21
 
 ### Périmètre
 
-Étape 2 de la Phase 4 : `sdk/src/agentops/transport.py` (nouveau), `client.py`, la suppression de `queue.py` (son point de collecte est passé dans le transport), les tests dans `sdk/tests` (`test_transport.py` est nouveau, `conftest.py`, `test_client.py` et `test_trace.py` ont changé), `sdk/README.md`, et le test de contrat côté backend `backend/tests/sdk_contract/test_ingest_contract.py`. L'utilisateur a retiré les options `batch_size` et `max_batch_bytes` le 2026-12-21, donc les limites des lots sont des constantes fixes. Aucune dépendance n'a été ajoutée. Pas encore commité.
+Étape 2 de la Phase 4 : `sdk/src/agentops/transport.py` (nouveau), `client.py`, la suppression de `queue.py` (son point de collecte est passé dans le transport), les tests dans `sdk/tests` (`test_transport.py` est nouveau, `conftest.py`, `test_client.py` et `test_trace.py` ont changé), `sdk/README.md`, et le test de contrat côté backend `backend/tests/sdk_contract/test_ingest_contract.py`. L'utilisateur a retiré les options `batch_size` et `max_batch_bytes` le 2026-12-21, donc les limites des lots sont des constantes fixes. Aucune dépendance n'a été ajoutée. Commits : 1ddfa1e (code) et 6c8a5b3 (docs).
 
-Les tests d'intégration contre le backend sous docker arrivent à l'étape 3.
+Les tests d'intégration contre le vrai backend arrivent à l'étape 3.
 
 ### Méthode
 
@@ -83,7 +83,7 @@ Trois relecteurs ont travaillé chacun sous un seul angle : le protocole d'inges
 
 Le contrôle final a lancé ruff, ruff format check, mypy strict, la vérification du lockfile uv et la suite sous couverture dans `sdk/` (241 tests à ce moment-là), sur Python 3.10 et dans un passage isolé sous 3.13, puis les mêmes vérifications et toute la suite backend (1646 tests). Il a appliqué 68 mutants à une copie jetable du SDK : 59 ont été détectés, parmi lesquels chaque correctif et chaque règle centrale (la coupe en octets, la répétition de l'élément d'exécution et sa position, les bornes du cache, les règles de nouvelle tentative et les formes de `Retry-After`, le découpage sur 413, l'arrêt sur 401 et 403, `follow_redirects`, le hook de fork, le finaliseur, le timer du délai total, l'absence de proxy pour http). Deux survivants étaient équivalents, un (les statistiques sans le verrou) ne peut pas être testé de façon déterministe, et six étaient de vrais trous dans les tests. De bout en bout, il a lancé le SDK contre uvicorn et une base de test : trois traces, dont une avec 150 événements pour franchir la coupe à 100 éléments, ont donné `flush(timeout=15)` = `True`, `{"sent": 161, "dropped": 0, "rejected": 0, "retried": 0}` et trois POST d'ingestion répondus en 200. Un second processus qui n'appelait jamais `flush` a vu sa trace envoyée par le hook `atexit`. La relecture avec une clé de lecture a montré les statuts attendus, `ValueError` comme type d'erreur, les tokens et 150 spans, et aucune chaîne `aok_` n'est apparue dans le log du serveur. Le contrôle a validé l'étape avec 5 constats mineurs.
 
-Les correctifs du contrôle final en ont fermé quatre, chaque test de non-régression vu en échec d'abord ou sous son mutant, et ont laissé le cinquième à l'utilisateur.
+Les correctifs du contrôle final en ont fermé quatre, chaque test de non-régression vu en échec d'abord ou sous son mutant, et ont laissé le cinquième à l'utilisateur. Le lead a supprimé le fichier avant le commit (voir l'étape 3).
 
 ### Constats
 
@@ -105,7 +105,7 @@ Les correctifs du contrôle final en ont fermé quatre, chaque test de non-régr
 | Mineur (contrôle final) | Une exception inattendue pendant l'envoi d'un lot faisait perdre ce lot sans le compter, donc `stats()` sous-comptait. | Corrigé. La garde se trouve dans `_deliver`, donc chaque moitié d'un découpage sur 413 est comptée séparément ; le lot compte dans `dropped` avec un WARNING par type d'exception. |
 | Mineur (contrôle final) | Le plafond de lecture de 64 KiB s'appliquait aux octets décodés après chaque morceau, donc une réponse gzip d'environ 300 KB faisait allouer environ 82 MB au thread d'envoi. L'en-tête `Accept-Encoding: identity` n'avait aucun test. | Corrigé. Un 200 ou un 422 avec un `Content-Encoding` autre qu'identity n'est jamais lu, et son lot est abandonné. L'en-tête est maintenant vérifié par un test. |
 | Mineur (contrôle final) | Six mutants d'un comportement requis ont survécu : la coupe à exactement 100 éléments, la vérification des 100 éléments avec une répétition, le plafond de lecture, l'en-tête identity, l'enregistrement `atexit` et le timeout du shutdown. | Corrigé. Un test pour chacun, parmi lesquels un sous-processus qui sort sans `flush` et un cas à 101 éléments qui sort en lots de 1, 99 et 2. Chaque nouveau test détecte son mutant. |
-| Mineur (contrôle final) | Un fichier non suivi dans `sdk/` contient des clés d'API de test et un jeton d'accès, et aucune règle d'exclusion ne le couvre, donc un `git add` trop large le commiterait. | Laissé à l'utilisateur. Il reste hors du commit, les fichiers sont ajoutés par leur nom, et l'utilisateur décide s'il le supprime et révoque les clés. |
+| Mineur (contrôle final) | Un fichier non suivi dans `sdk/` contient des clés d'API de test et un jeton d'accès, et aucune règle d'exclusion ne le couvre, donc un `git add` trop large le commiterait. | Supprimé par le lead avant le commit. Ses clés appartenaient à un tenant jetable de la base de test locale. |
 
 ### Verdict
 
@@ -125,3 +125,41 @@ Tests à la fin de l'étape : 248 tests SDK réussis (le venv du SDK tourne sous
 - Les scripts jetables des relecteurs n'ont pas été relancés après les correctifs ; les tests de non-régression couvrent les mêmes cas.
 
 Le risque « rien n'est encore envoyé » de l'étape 1 est fermé. La liste complète se trouve dans [security-model.md § Limites connues et risques résiduels](../security-model.md#limites-connues-et-risques-résiduels).
+
+## Étape 3 : intégration contre le vrai backend
+
+Date : 2026-12-21
+
+### Périmètre
+
+Étape 3 de la Phase 4 : `backend/tests/sdk_contract/test_live_server.py` (nouveau). La roadmap prévoyait ces tests contre le backend dockerisé, mais le backend n'a pas encore d'image. Le 2026-12-21, l'utilisateur a donc choisi de les lancer contre un vrai serveur uvicorn sur 127.0.0.1, avec le Postgres et le Redis de la stack compose de dev. Le passage contre l'image docker arrive avec la phase infra. Aucun code du SDK ni du backend n'a changé. Commit : e436735 (tests), puis le commit qui ajoute cette section.
+
+### Méthode
+
+Le lead a écrit et relu les tests sans workflow, parce que l'étape ajoute un seul fichier de tests et aucun code de production. Une fixture de module lance le backend avec uvicorn dans un sous-processus, sur un port loopback libre, contre la base de test, avec les mêmes peppers et la même clé maître que l'application en processus : les clés créées par les fixtures de test marchent donc sur le serveur. Elle attend `/api/v1/readyz` et arrête le serveur à la fin. Il y a quatre tests :
+
+- Les trois traces du test de contrat, plus une trace avec 150 événements et 8 spans d'environ 200 Ko chacun, soit environ 1,6 Mo en tout. `flush` renvoie `True`, et rien n'est rejeté, abandonné ni renvoyé. La relecture montre les statuts, les types d'erreur, les tokens, le coût, l'arbre de spans et les 158 spans de la grosse trace. Le log du serveur ne contient aucun 413.
+- Un processus qui se termine sans `flush` : le hook `atexit` envoie sa trace, le processus se termine en moins de 15 s, et la trace se relit en COMPLETED.
+- Un processus qui plante avec `os._exit` dans un span, juste après un `flush` : la trace reste RUNNING jusqu'à ce que `reap_abandoned` la passe en échec avec `abandoned`.
+- Une clé bien formée que le serveur ne connaît pas : le SDK reçoit un 401, arrête d'envoyer, ne renvoie rien et compte ses 4 éléments comme abandonnés.
+
+Chaque test vérifie aussi que sa clé n'apparaît jamais dans le log du serveur. Pour vérifier la garde sur la coupe en octets, le lead a monté `MAX_BATCH_BYTES` à 5_000_000 dans le SDK : le premier test a échoué sur un 413 dans le log du serveur. Monter `MAX_BATCH_ITEMS` à 10_000 n'a rien fait échouer, ce qui est attendu : le serveur accepte jusqu'à 500 éléments, et les tests unitaires couvrent la coupe à 100. Le fichier du SDK a été remis en place et vérifié intact. Les quatre tests sont passés trois fois de suite.
+
+### Constats
+
+Aucun constat : face au vrai serveur, le SDK s'est comporté comme le disent les tests unitaires et de contrat.
+
+Une correction sur l'étape 2 : le contrôle final avait laissé `sdk/keys.json`, avec les clés et le jeton d'accès d'un tenant jetable de la base de test locale. Le lead l'a supprimé avant le commit de l'étape 2, donc il n'est jamais arrivé dans le dépôt.
+
+### Verdict
+
+L'étape 3 est validée. Les étapes 1 et 2 l'étaient déjà, donc la revue de sécurité de la Phase 4 est close : aucun constat critique, et aucun constat majeur encore ouvert. Le point de contrôle de fin de phase revient à l'utilisateur.
+
+Tests à la fin de l'étape : 248 tests SDK, inchangés ; 1650 tests backend qui passent, dont 106 dans `tests/sdk_contract` ; ruff, ruff format check et mypy strict sans erreur.
+
+### Risques résiduels
+
+- Les tests d'intégration tournent contre uvicorn, pas contre une image docker du backend, qui n'existe pas encore. La phase infra devra les lancer contre l'image.
+- Ils ont besoin de la stack compose de dev et d'un port loopback libre, comme le reste de la suite backend a besoin de la stack.
+- Le test des exécutions abandonnées appelle `reap_abandoned` directement avec une horloge avancée de 31 minutes, pas par Celery beat.
+- Les risques résiduels des étapes 1 et 2 tiennent toujours.

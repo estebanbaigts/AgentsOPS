@@ -6,7 +6,7 @@ AgentOps is an observability, evaluation and reliability platform for AI agents.
 
 ## Status
 
-Phase 1 (architecture) is approved. Phase 2 (backend foundation) is complete, pending the end of phase checkpoint. Phase 3 (observability and runtime) is complete, and the user approved its checkpoint on 2026-12-20: model prices, the cost lookup, analytics, the LLM providers, the Celery worker with the abandoned execution reaper, and the execution runtime (workflow definitions, then runs with their quotas and reapers) are done, and security gate 5 passes. Phase 4, the Python SDK, is in progress: the SDK core (step 1) and the transport that sends the data (step 2) are done, and both pass their security review. The integration tests against the real backend come in step 3. This section lists only what is implemented and validated, and it is updated at the end of each phase.
+Phase 1 (architecture) is approved. Phase 2 (backend foundation) is complete, pending the end of phase checkpoint. Phase 3 (observability and runtime) is complete, and the user approved its checkpoint on 2026-12-20: model prices, the cost lookup, analytics, the LLM providers, the Celery worker with the abandoned execution reaper, and the execution runtime (workflow definitions, then runs with their quotas and reapers) are done, and security gate 5 passes. Phase 4, the Python SDK, is complete, pending the end of phase checkpoint: the SDK core (step 1), the transport that sends the data (step 2) and the integration tests against a real backend server (step 3) are done, and the Phase 4 security review is closed. This section lists only what is implemented and validated, and it is updated at the end of each phase.
 
 | Area | State |
 | - | - |
@@ -24,7 +24,7 @@ Phase 1 (architecture) is approved. Phase 2 (backend foundation) is complete, pe
 | Backend: workflow runs, runner, quotas and runtime reaper (step 5b) | Implemented and tested (1544 tests, 95% coverage) |
 | SDK: core (traces, spans, `llm_call`, `log_event`, serialisation, client side redaction), Phase 4 step 1 | Implemented and tested (158 SDK tests, 99% coverage; 101 backend contract tests, 1645 backend tests in total) |
 | SDK: transport (thread, batches, retries, `flush`, `shutdown`, `atexit`, fork safety), Phase 4 step 2 | Implemented and tested (248 SDK tests, 99% coverage; 102 backend contract tests, 1646 backend tests in total) |
-| SDK: integration tests against the real backend (step 3) | Not started |
+| SDK: integration tests against a real uvicorn server, Phase 4 step 3 | Implemented and tested (4 integration tests; 106 backend contract tests, 1650 backend tests in total) |
 | Frontend, infra | Not started |
 
 ## Documentation

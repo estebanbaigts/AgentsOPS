@@ -6,7 +6,7 @@ AgentOps est une plateforme d'observabilité, d'évaluation et de fiabilité pou
 
 ## État
 
-La phase 1 (architecture) est approuvée. La phase 2 (fondations du backend) est terminée, en attente du point de contrôle de fin de phase. La phase 3 (observabilité et moteur d'exécution) est terminée, et l'utilisateur a approuvé son point de contrôle le 2026-12-20 : les prix des modèles, la recherche de coût, l'analytique, les fournisseurs LLM, le worker Celery avec la tâche de nettoyage des exécutions abandonnées et le moteur d'exécution (les définitions de workflows, puis les lancements avec leurs quotas et leurs tâches de nettoyage) sont faits, et le jalon de sécurité 5 est validé. La phase 4, le SDK Python, est en cours : le cœur du SDK (étape 1) et le transport qui envoie les données (étape 2) sont faits, et leurs revues de sécurité sont validées. Les tests d'intégration contre le vrai backend arrivent à l'étape 3. Cette section ne liste que ce qui est implémenté et validé, et elle est mise à jour à la fin de chaque phase.
+La phase 1 (architecture) est approuvée. La phase 2 (fondations du backend) est terminée, en attente du point de contrôle de fin de phase. La phase 3 (observabilité et moteur d'exécution) est terminée, et l'utilisateur a approuvé son point de contrôle le 2026-12-20 : les prix des modèles, la recherche de coût, l'analytique, les fournisseurs LLM, le worker Celery avec la tâche de nettoyage des exécutions abandonnées et le moteur d'exécution (les définitions de workflows, puis les lancements avec leurs quotas et leurs tâches de nettoyage) sont faits, et le jalon de sécurité 5 est validé. La phase 4, le SDK Python, est terminée, en attente du point de contrôle de fin de phase : le cœur du SDK (étape 1), le transport qui envoie les données (étape 2) et les tests d'intégration contre un vrai serveur backend (étape 3) sont faits, et la revue de sécurité de la phase 4 est close. Cette section ne liste que ce qui est implémenté et validé, et elle est mise à jour à la fin de chaque phase.
 
 | Domaine | État |
 | - | - |
@@ -24,7 +24,7 @@ La phase 1 (architecture) est approuvée. La phase 2 (fondations du backend) est
 | Backend : lancements de workflows, runner, quotas et nettoyage du moteur d'exécution (étape 5b) | Implémenté et testé (1544 tests, 95 % de couverture) |
 | SDK : cœur (traces, spans, `llm_call`, `log_event`, sérialisation, masquage côté client), phase 4 étape 1 | Implémenté et testé (158 tests SDK, 99 % de couverture ; 101 tests de contrat côté backend, 1645 tests backend au total) |
 | SDK : transport (thread, lots, nouvelles tentatives, `flush`, `shutdown`, `atexit`, compatibilité avec fork), phase 4 étape 2 | Implémenté et testé (248 tests SDK, 99 % de couverture ; 102 tests de contrat côté backend, 1646 tests backend au total) |
-| SDK : tests d'intégration contre le vrai backend (étape 3) | Non démarré |
+| SDK : tests d'intégration contre un vrai serveur uvicorn, phase 4 étape 3 | Implémenté et testé (4 tests d'intégration ; 106 tests de contrat côté backend, 1650 tests backend au total) |
 | Frontend, infra | Non démarré |
 
 ## Documentation

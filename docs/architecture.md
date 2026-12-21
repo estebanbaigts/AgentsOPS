@@ -1,6 +1,6 @@
 # AgentOps : spécification produit et architecture système
 
-Statut : phase 1, révisée après la revue d'architecture (voir [reviews/phase-1-architecture-review.md](reviews/phase-1-architecture-review.md)) et validée. La phase 2 implémente le socle du backend : identité, tenants, agents et le côté sdk des exécutions ; le reste arrive dans les phases suivantes, comme le note [DEVLOG.md](DEVLOG.md). La phase 4 construit le SDK Python dans son propre package, dans `sdk/` : le cœur (étape 1) et le transport (étape 2) sont faits, et l'étape 3 lance les tests d'intégration contre le vrai backend (voir [sdk-design.md](sdk-design.md)).
+Statut : phase 1, révisée après la revue d'architecture (voir [reviews/phase-1-architecture-review.md](reviews/phase-1-architecture-review.md)) et validée. La phase 2 implémente le socle du backend : identité, tenants, agents et le côté sdk des exécutions ; le reste arrive dans les phases suivantes, comme le note [DEVLOG.md](DEVLOG.md). La phase 4 construit le SDK Python dans son propre package, dans `sdk/` : le cœur (étape 1) et le transport (étape 2) sont faits, et l'étape 3 lance les tests d'intégration contre un vrai serveur uvicorn, donc la phase 4 est terminée (voir [sdk-design.md](sdk-design.md)).
 
 ## 1. Spécification produit
 

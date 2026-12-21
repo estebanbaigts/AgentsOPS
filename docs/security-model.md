@@ -216,7 +216,7 @@ Chaque phase a un document de revue dans `docs/reviews/`. Il couvre les jalons a
 5. Intégrations LLM externes (Phase 3), revues en trois parties à mesure que sont arrivées les étapes qui appellent les fournisseurs, et validées avec l'étape 5b : voir [reviews/phase-3-security-review.md](reviews/phase-3-security-review.md)
 6. Déploiement en production (Phase 7), avec un scan de base OWASP ZAP contre la stack en fonctionnement
 
-La phase 4 (SDK) n'ajoute pas de jalon numéroté, mais elle passe la même revue, étape par étape, dans [reviews/phase-4-security-review.md](reviews/phase-4-security-review.md). L'étape 1 (cœur du SDK) et l'étape 2 (transport) sont validées, et la revue se ferme avec l'étape 3.
+La phase 4 (SDK) n'ajoute pas de jalon numéroté, mais elle passe la même revue, étape par étape, dans [reviews/phase-4-security-review.md](reviews/phase-4-security-review.md). Les étapes 1 (cœur du SDK), 2 (transport) et 3 (intégration contre le vrai backend) sont validées, donc la revue de la phase 4 est close.
 
 Un constat critique bloque la phase.
 
